@@ -76,6 +76,7 @@ function requestPersistentStorage(): void {
 export interface AuthStore {
   ready: Accessor<boolean>;
   verified: Accessor<boolean>;
+  networkOffline: Accessor<boolean>;
   user: Accessor<User | null>;
   registrationOpen: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
@@ -93,6 +94,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   const initialSnapshot = readAuthSnapshot();
   const [ready, setReady] = createSignal(initialSnapshot !== null);
   const [verified, setVerified] = createSignal(false);
+  const [networkOffline, setNetworkOffline] = createSignal(false);
   const [user, setUserSignal] = createSignal<User | null>(
     initialSnapshot?.user ?? null,
   );
@@ -197,6 +199,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
 
     if (meRes.status === "fulfilled") {
+      setNetworkOffline(false);
       const { data, response } = meRes.value;
       if (isCloudflareAccessRedirect(response)) {
         setVerified(false);
@@ -207,8 +210,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
         handleUnauthorized(false);
       }
       // On 5xx/408/425/429 keep any hydrated cached user intact.
+    } else {
+      // On network rejection (TypeError) keep any hydrated cached user intact.
+      setNetworkOffline(true);
     }
-    // On network rejection (TypeError) keep any hydrated cached user intact.
 
     setReady(true);
   }
@@ -347,6 +352,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   const store: AuthStore = {
     ready,
     verified,
+    networkOffline,
     user,
     registrationOpen,
     cfAccessExpired,

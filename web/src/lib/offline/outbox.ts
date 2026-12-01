@@ -46,6 +46,8 @@ const BASE_BACKOFF_MS = 1_000;
 const SYNC_LEASE_MS = 45_000;
 const FETCH_TIMEOUT_MS = 30_000;
 const MAX_RETRY_ATTEMPTS = 8;
+// Leave a 1-hour safety margin under the server's 7-day idempotency retention window.
+const IDEMPOTENCY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000 - 60 * 60 * 1000;
 
 function parseRetryAfterMs(header: string | null): number | null {
   if (!header) return null;
@@ -331,11 +333,30 @@ export class OfflineOutbox {
 
   async retryItem(id: string): Promise<void> {
     if (this.destroyed) return;
+    const now = Date.now();
     const updated = await this.withOutboxLock(() =>
       this.storage.updateOutboxIf(
         id,
-        (cur) =>
-          !cur.indeterminate && (cur.status === "conflict" || cur.status === "failed"),
+        (cur) => {
+          if (cur.indeterminate || (cur.status !== "conflict" && cur.status !== "failed")) {
+            return false;
+          }
+          const isPermanentClientError =
+            cur.httpStatus !== undefined &&
+            cur.httpStatus >= 400 &&
+            cur.httpStatus < 500 &&
+            cur.httpStatus !== 408 &&
+            cur.httpStatus !== 425 &&
+            cur.httpStatus !== 429;
+          if (
+            !isPermanentClientError &&
+            cur.firstAttemptedAt !== undefined &&
+            now - cur.firstAttemptedAt >= IDEMPOTENCY_RETENTION_MS
+          ) {
+            return false;
+          }
+          return true;
+        },
         (cur) => {
           // Only mint a fresh idempotency key after a confirmed permanent 4xx rejection;
           // retryable failures (5xx/408/425/429) may still be running or committed.
@@ -351,6 +372,9 @@ export class OfflineOutbox {
             idempotencyKey: isPermanentClientError
               ? generateIdempotencyKey()
               : cur.idempotencyKey,
+            firstAttemptedAt: isPermanentClientError
+              ? undefined
+              : cur.firstAttemptedAt,
             status: "pending",
             error: undefined,
             httpStatus: undefined,
@@ -358,7 +382,7 @@ export class OfflineOutbox {
             syncLeaseUntil: undefined,
             nextRetryAt: undefined,
             attempts: 0,
-            updatedAt: Date.now(),
+            updatedAt: now,
           };
         },
       ),
@@ -539,10 +563,18 @@ export class OfflineOutbox {
         const claimNow = Date.now();
         const leaseUntil = claimNow + SYNC_LEASE_MS;
         let persistedRetryAt: number | undefined;
+        let expiredAttempt = false;
         const claimed = await this.storage.updateOutboxIf(
           id,
           (cur) => {
             if (cur.status !== "pending") return false;
+            if (
+              cur.firstAttemptedAt !== undefined &&
+              claimNow - cur.firstAttemptedAt >= IDEMPOTENCY_RETENTION_MS
+            ) {
+              expiredAttempt = true;
+              return false;
+            }
             if (cur.nextRetryAt !== undefined && cur.nextRetryAt > claimNow) {
               persistedRetryAt = cur.nextRetryAt;
               return false;
@@ -552,6 +584,7 @@ export class OfflineOutbox {
           (cur) => ({
             ...cur,
             status: "syncing",
+            firstAttemptedAt: cur.firstAttemptedAt ?? claimNow,
             syncLeaseUntil: leaseUntil,
             nextRetryAt: undefined,
             updatedAt: claimNow,
@@ -559,6 +592,38 @@ export class OfflineOutbox {
         );
         if (this.destroyed) break;
         if (!claimed) {
+          if (expiredAttempt) {
+            const indeterminateItem = await this.storage.updateOutboxIf(
+              id,
+              (cur) =>
+                cur.status === "pending" &&
+                cur.firstAttemptedAt !== undefined &&
+                claimNow - cur.firstAttemptedAt >= IDEMPOTENCY_RETENTION_MS,
+              (cur) => ({
+                ...cur,
+                status: "failed",
+                indeterminate: true,
+                syncLeaseUntil: undefined,
+                nextRetryAt: undefined,
+                error:
+                  "Previous attempt expired past the 7-day idempotency window; refresh to verify state before discarding.",
+                updatedAt: Date.now(),
+              }),
+            );
+            if (this.destroyed) break;
+            if (indeterminateItem) {
+              this.bumpMutationSeq();
+              await this.storage.clearCache();
+              if (this.destroyed) break;
+              this.items = this.items.map((i) =>
+                i.id === id ? indeterminateItem : i,
+              );
+              blockedLanes.add(current.lane);
+              this.emit();
+              this.broadcast();
+            }
+            continue;
+          }
           // Another tab claimed or backed off the lane head; block this lane to preserve FIFO.
           blockedLanes.add(current.lane);
           noteRetryDelay(

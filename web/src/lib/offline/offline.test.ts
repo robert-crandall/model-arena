@@ -968,4 +968,67 @@ describe("IndexedDB storage & Cloudflare Access error normalization", () => {
     expect(isCloudflareAccessRedirect(response)).toBe(true);
     vi.restoreAllMocks();
   });
+
+  it("marks previously attempted mutations indeterminate past the 7-day idempotency window while sending never-attempted offline work", async () => {
+    const storage = new MemoryOfflineStorage("retention-user", false);
+    const eightDaysAgo = Date.now() - 8 * 24 * 60 * 60 * 1000;
+
+    await storage.putCache({
+      key: "/api/leaderboard?days=90",
+      data: { stale: true },
+      cachedAt: eightDaysAgo,
+    });
+    await storage.appendOutbox({
+      id: "ob-expired-attempt",
+      lane: "lane-expired",
+      method: "POST",
+      path: "/api/runs",
+      body: { title: "Already attempted 8d ago" },
+      label: "Expired attempted write",
+      idempotencyKey: "k-expired-1",
+      status: "pending",
+      attempts: 1,
+      firstAttemptedAt: eightDaysAgo,
+      createdAt: eightDaysAgo,
+      updatedAt: eightDaysAgo,
+    });
+    await storage.appendOutbox({
+      id: "ob-never-attempted",
+      lane: "lane-fresh",
+      method: "POST",
+      path: "/api/runs",
+      body: { title: "Created 8d ago offline, never sent" },
+      label: "Never attempted offline write",
+      idempotencyKey: "k-fresh-1",
+      status: "pending",
+      attempts: 0,
+      createdAt: eightDaysAgo,
+      updatedAt: eightDaysAgo,
+    });
+
+    const sentKeys: string[] = [];
+    const outbox = new OfflineOutbox(storage, {
+      fetchImpl: async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        sentKeys.push(headers.get("Idempotency-Key") ?? "");
+        return jsonResp({ ok: true }, 201);
+      },
+    });
+    await outbox.init();
+    await outbox.flush();
+
+    // Only the never-attempted mutation was sent; the expired previously-attempted one was NOT replayed.
+    expect(sentKeys).toEqual(["k-fresh-1"]);
+    const snap = outbox.getSnapshot();
+    expect(snap.items).toHaveLength(1);
+    expect(snap.items[0].id).toBe("ob-expired-attempt");
+    expect(snap.items[0].status).toBe("failed");
+    expect(snap.items[0].indeterminate).toBe(true);
+    expect(await storage.getCache("/api/leaderboard?days=90")).toBeNull();
+
+    // Retry must refuse to re-send an indeterminate expired item.
+    await outbox.retryItem("ob-expired-attempt");
+    expect(sentKeys).toEqual(["k-fresh-1"]);
+    outbox.destroy();
+  });
 });

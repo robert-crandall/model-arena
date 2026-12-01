@@ -841,4 +841,115 @@ describe("Offline AuthProvider, OfflineStatusBar & cached Model Arena views", ()
       expect(resultsB).toEqual([{ saved: 42 }]);
     });
   });
+
+  it("gates fresh leaderboard fetches and cache writes on verified user identity", async () => {
+    localStorage.setItem(
+      "model-arena:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+      }),
+    );
+
+    const storage = await openOfflineStorage(DEMO_USER.id);
+    await storage.putCache({
+      key: buildCacheKey("/api/leaderboard", { days: 90 }),
+      data: makeLeaderboard(90, 3, "user-a-cached-model"),
+      cachedAt: Date.now(),
+    });
+    await storage.putCache({
+      key: buildCacheKey("/api/coding-leaderboard", { days: 90 }),
+      data: makeCodingLeaderboard(90, 2, "user-a-cached-model"),
+      cachedAt: Date.now(),
+    });
+    storage.close();
+
+    let resolveMe!: (resp: Response) => void;
+    let leaderboardFetches = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return new Promise<Response>((resolve) => {
+          resolveMe = resolve;
+        });
+      }
+      if (url.pathname === "/api/leaderboard") {
+        leaderboardFetches += 1;
+        return jsonResp(makeLeaderboard(90, 9, "verified-fresh-model"));
+      }
+      if (url.pathname === "/api/coding-leaderboard") {
+        return jsonResp(makeCodingLeaderboard(90, 4, "verified-fresh-model"));
+      }
+      const arena = emptyArenaResp(url.pathname);
+      if (arena) return arena;
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    // Cached data renders immediately while /api/auth/me is still pending,
+    // without issuing fresh leaderboard requests before identity is verified.
+    await waitFor(() => {
+      expect(host.textContent).toContain("user-a-cached-model");
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(leaderboardFetches).toBe(0);
+
+    // Once /api/auth/me verifies DEMO_USER, fresh leaderboards fetch and update the view.
+    resolveMe(jsonResp(DEMO_USER));
+    await waitFor(() => {
+      expect(leaderboardFetches).toBe(1);
+      expect(host.textContent).toContain("verified-fresh-model");
+    });
+  });
+
+  it("does not trigger an unbounded refresh loop when one leaderboard read rejects and another succeeds", async () => {
+    let leaderboardCalls = 0;
+    let codingCalls = 0;
+    let shadowCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/leaderboard") {
+        leaderboardCalls += 1;
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.pathname === "/api/coding-leaderboard") {
+        codingCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return jsonResp(makeCodingLeaderboard(90, 1, "coding-ok-model"));
+      }
+      if (url.pathname === "/api/shadow-leaderboard") {
+        shadowCalls += 1;
+        return jsonResp(makeShadowLeaderboard(90, "coding", "bout-ok"));
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(leaderboardCalls).toBe(1);
+      expect(codingCalls).toBe(1);
+      expect(shadowCalls).toBe(1);
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(leaderboardCalls).toBe(1);
+    expect(codingCalls).toBe(1);
+    expect(shadowCalls).toBe(1);
+  });
 });

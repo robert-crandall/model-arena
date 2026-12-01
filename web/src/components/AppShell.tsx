@@ -4,6 +4,7 @@ import {
   createSignal,
   For,
   Match,
+  onSettled,
   Show,
   Switch,
 } from "solid-js";
@@ -121,6 +122,8 @@ function AppShellContent(props: { user: User }) {
   let currentShadowTrack: ShadowTrackFilter = "all";
   let currentShadowSource: ShadowSourceFilter = "all";
   let currentOnline = offline.online();
+  let currentVerified = auth.verified();
+  let prevVerified = false;
   let initializedRead = false;
 
   const unsyncedCount = () => offline.pendingCount() + offline.attentionCount();
@@ -198,6 +201,24 @@ function AppShellContent(props: { user: User }) {
       );
 
     const cache = offline.cache();
+    if (!currentVerified) {
+      const cached = cache
+        ? await cache.get<ShadowLeaderboard>(cacheKey)
+        : null;
+      if (seq !== shadowLoadSeq) return;
+      if (cached) {
+        setShadowBoard(cached.data);
+      } else {
+        setShadowBoard(null);
+        if (!currentOnline) {
+          setShadowUncachedNotice(
+            "This shadow bout filter is not cached on this device yet. Reconnect to load it.",
+          );
+        }
+      }
+      return;
+    }
+
     if (!cache) {
       const res = await loadFresh();
       if (seq !== shadowLoadSeq) return;
@@ -282,6 +303,24 @@ function AppShellContent(props: { user: User }) {
 
     try {
       const cache = offline.cache();
+      if (!currentVerified) {
+        const [lbCached, codingCached] = cache
+          ? await Promise.all([
+              cache.get<Leaderboard>(lbKey),
+              cache.get<CodingLeaderboard>(codingKey),
+            ])
+          : [null, null];
+        if (seq !== arenaLoadSeq) return;
+        setLeaderboard(lbCached?.data ?? null);
+        setCodingBoard(codingCached?.data ?? null);
+        if ((!lbCached || !codingCached) && !currentOnline) {
+          setArenaUncachedNotice(
+            "This filter combination is not cached on this device yet. Reconnect to load it.",
+          );
+        }
+        return;
+      }
+
       if (!cache) {
         const [lbRes, codingRes] = await Promise.all([loadLb(), loadCoding()]);
         if (seq !== arenaLoadSeq) return;
@@ -343,21 +382,55 @@ function AppShellContent(props: { user: User }) {
   }
 
   createEffect(
-    () => ({ ready: offline.ready(), online: offline.online() }),
-    (state) => {
-      const wasOnline = currentOnline;
-      currentOnline = state.online;
-      if (!state.ready) return;
-      if (!initializedRead) {
-        initializedRead = true;
-        void loadArenaData(currentDays, currentRepo);
-        return;
-      }
-      if (state.online && !wasOnline) {
-        void loadArenaData(currentDays, currentRepo);
+    () => auth.networkOffline(),
+    (isNetOffline) => {
+      if (isNetOffline) {
+        offline.markOffline();
       }
     },
   );
+
+  createEffect(
+    () => offline.online(),
+    (isOnline) => {
+      currentOnline = isOnline;
+    },
+  );
+
+  createEffect(
+    () => ({ ready: offline.ready(), verified: auth.verified() }),
+    (state) => {
+      currentVerified = state.verified;
+      if (!state.ready) {
+        prevVerified = state.verified;
+        return;
+      }
+      if (!initializedRead) {
+        initializedRead = true;
+        prevVerified = state.verified;
+        void loadArenaData(currentDays, currentRepo);
+        return;
+      }
+      if (state.verified && !prevVerified) {
+        prevVerified = state.verified;
+        void loadArenaData(currentDays, currentRepo);
+        return;
+      }
+      prevVerified = state.verified;
+    },
+  );
+
+  onSettled(() => {
+    const onWindowOnline = () => {
+      if (currentVerified) {
+        void loadArenaData(currentDays, currentRepo);
+      }
+    };
+    window.addEventListener("online", onWindowOnline);
+    return () => {
+      window.removeEventListener("online", onWindowOnline);
+    };
+  });
 
   const reviewCards = createMemo<ModelScorecard[]>(() =>
     (leaderboard()?.models ?? []).filter(
@@ -559,6 +632,9 @@ function AppShellContent(props: { user: User }) {
 
   function handleFilterSubmit(e: SubmitEvent) {
     e.preventDefault();
+    if (!currentVerified) {
+      void auth.revalidate();
+    }
     void loadArenaData(currentDays, currentRepo);
   }
 
