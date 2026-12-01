@@ -48,7 +48,9 @@ run: ## Run the release binary built by `make build`
 dev: ## Run Vite on :5173 with the Rust API server on :8080
 	@scripts/dev.sh
 
-web/build/index.html:
+WEB_SOURCES := web/index.html web/vite.config.ts web/package.json $(wildcard web/public/*) $(shell find web/src -type f)
+
+web/build/index.html: $(WEB_SOURCES)
 	cd web && bun run build
 
 test: web/build/index.html ## Run Rust unit/integration tests and frontend Vitest suite

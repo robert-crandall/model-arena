@@ -1,14 +1,15 @@
 import {
+  createEffect,
   createMemo,
   createSignal,
   For,
   Match,
-  onSettled,
   Show,
   Switch,
 } from "solid-js";
 import {
   api,
+  classifyApiFailure,
   type ApiToken,
   type CodingLeaderboard,
   type CreatedApiToken,
@@ -21,7 +22,9 @@ import {
   type User,
 } from "../lib/api/client";
 import { useAuth } from "../lib/auth";
+import { buildCacheKey, OfflineProvider, useOffline } from "../lib/offline";
 import { ArenaOverview } from "./ArenaOverview";
+import { OfflineStatusBar } from "./OfflineStatusBar";
 import { ThemePicker } from "./ThemePicker";
 
 type ArenaTab =
@@ -58,11 +61,33 @@ function formatModelLabel(model: string, effort?: string): string {
 
 export function AppShell(props: { user: User }) {
   const auth = useAuth();
+
+  return (
+    <OfflineProvider
+      userId={props.user.id}
+      verified={auth.verified()}
+      cfAccessExpired={auth.cfAccessExpired()}
+      onRevalidate={() => auth.revalidate()}
+      onUnauthorized={() => auth.markUnauthorized()}
+      onUserMismatch={() => void auth.revalidate()}
+      onCloudflareAccessExpired={() => auth.markCfAccessExpired()}
+    >
+      <AppShellContent user={props.user} />
+    </OfflineProvider>
+  );
+}
+
+function AppShellContent(props: { user: User }) {
+  const auth = useAuth();
+  const offline = useOffline();
   const [activeTab, setActiveTab] = createSignal<ArenaTab>("overview");
   const [daysWindow, setDaysWindow] = createSignal<number>(90);
   const [repoFilter, setRepoFilter] = createSignal<string>("");
   const [arenaLoading, setArenaLoading] = createSignal(false);
   const [arenaError, setArenaError] = createSignal<string | null>(null);
+  const [arenaUncachedNotice, setArenaUncachedNotice] = createSignal<
+    string | null
+  >(null);
   const [leaderboard, setLeaderboard] = createSignal<Leaderboard | null>(null);
   const [codingBoard, setCodingBoard] = createSignal<CodingLeaderboard | null>(
     null,
@@ -74,7 +99,9 @@ export function AppShell(props: { user: User }) {
   const [shadowSource, setShadowSource] =
     createSignal<ShadowSourceFilter>("all");
   const [shadowError, setShadowError] = createSignal<string | null>(null);
-
+  const [shadowUncachedNotice, setShadowUncachedNotice] = createSignal<
+    string | null
+  >(null);
 
   const [tokensLoaded, setTokensLoaded] = createSignal(false);
   const [tokens, setTokens] = createSignal<ApiToken[]>([]);
@@ -84,97 +111,230 @@ export function AppShell(props: { user: User }) {
   );
   const [tokenError, setTokenError] = createSignal<string | null>(null);
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
+  const [confirmLogout, setConfirmLogout] = createSignal(false);
   const [creating, setCreating] = createSignal(false);
   let tokenLoadSeq = 0;
   let arenaLoadSeq = 0;
   let shadowLoadSeq = 0;
+  let currentDays = 90;
+  let currentRepo = "";
+  let currentShadowTrack: ShadowTrackFilter = "all";
+  let currentShadowSource: ShadowSourceFilter = "all";
+  let currentOnline = offline.online();
+  let initializedRead = false;
 
-  async function loadShadowData(
-    days = daysWindow(),
-    repo = repoFilter(),
-    track = shadowTrack(),
-    source = shadowSource(),
-  ) {
-    const seq = ++shadowLoadSeq;
-    setShadowError(null);
-    const trimmedRepo = repo.trim() || undefined;
+  const unsyncedCount = () => offline.pendingCount() + offline.attentionCount();
+
+  async function fetchRead<T>(
+    run: () => Promise<{
+      data?: T;
+      error?: { error?: string };
+      response?: Response;
+    }>,
+    fallbackError: string,
+  ): Promise<{ data?: T; offline?: boolean; error?: string }> {
     try {
-      const res = await api.GET("/api/shadow-leaderboard", {
-        params: {
-          query: {
-            days,
-            repo: trimmedRepo,
-            track: track === "all" ? undefined : track,
-            championSource: source === "all" ? undefined : source,
-          },
-        },
-      });
-      if (seq !== shadowLoadSeq) return;
-      if (res.error || !res.data) {
-        setShadowBoard(null);
-        setShadowError(
-          res.error?.error ?? "Could not load shadow bout telemetry.",
-        );
-        return;
+      const res = await run();
+      if (res.response?.ok && res.data !== undefined && !res.error) {
+        offline.markOnline();
+        return { data: res.data };
       }
-      setShadowBoard(res.data);
+      const kind = classifyApiFailure(res.response);
+      if (kind === "cf_access") {
+        auth.markCfAccessExpired();
+        return { offline: true, error: res.error?.error ?? fallbackError };
+      }
+      if (kind === "unauthorized") {
+        auth.markUnauthorized();
+        return { error: res.error?.error ?? fallbackError };
+      }
+      if (kind === "offline") {
+        offline.markOffline();
+        return { offline: true, error: fallbackError };
+      }
+      return {
+        offline: !currentOnline,
+        error: res.error?.error ?? fallbackError,
+      };
     } catch {
-      if (seq !== shadowLoadSeq) return;
-      setShadowBoard(null);
-      setShadowError("Could not load shadow bout telemetry.");
+      offline.markOffline();
+      return { offline: true };
     }
   }
 
-  async function loadArenaData(days = daysWindow(), repo = repoFilter()) {
+  async function loadShadowData(
+    days = currentDays,
+    repo = currentRepo,
+    track = currentShadowTrack,
+    source = currentShadowSource,
+  ) {
+    const seq = ++shadowLoadSeq;
+    setShadowError(null);
+    setShadowUncachedNotice(null);
+    const trimmedRepo = repo.trim() || undefined;
+    const trackParam = track === "all" ? undefined : track;
+    const sourceParam = source === "all" ? undefined : source;
+    const cacheKey = buildCacheKey("/api/shadow-leaderboard", {
+      days,
+      repo: trimmedRepo,
+      track: trackParam,
+      championSource: sourceParam,
+    });
+
+    const loadFresh = () =>
+      fetchRead(
+        () =>
+          api.GET("/api/shadow-leaderboard", {
+            params: {
+              query: {
+                days,
+                repo: trimmedRepo,
+                track: trackParam,
+                championSource: sourceParam,
+              },
+            },
+          }),
+        "Could not load shadow bout telemetry.",
+      );
+
+    const cache = offline.cache();
+    if (!cache) {
+      const res = await loadFresh();
+      if (seq !== shadowLoadSeq) return;
+      if (res.data !== undefined) {
+        setShadowBoard(res.data);
+        return;
+      }
+      setShadowBoard(null);
+      if (res.offline || !currentOnline) {
+        setShadowUncachedNotice(
+          "This shadow bout filter is not cached on this device yet. Reconnect to load it.",
+        );
+      } else {
+        setShadowError(res.error ?? "Could not load shadow bout telemetry.");
+      }
+      return;
+    }
+
+    const res = await cache.swr<ShadowLeaderboard>(cacheKey, loadFresh, (data) => {
+      if (seq !== shadowLoadSeq) return;
+      setShadowBoard(data);
+      setShadowError(null);
+      setShadowUncachedNotice(null);
+    });
+    if (seq !== shadowLoadSeq) return;
+    if (res.data === null) {
+      setShadowBoard(null);
+      if (res.offline || !currentOnline) {
+        setShadowUncachedNotice(
+          "This shadow bout filter is not cached on this device yet. Reconnect to load it.",
+        );
+      } else {
+        setShadowError(res.error ?? "Could not load shadow bout telemetry.");
+      }
+    }
+  }
+
+  async function loadArenaData(days = currentDays, repo = currentRepo) {
     const seq = ++arenaLoadSeq;
     setArenaLoading(true);
     setArenaError(null);
+    setArenaUncachedNotice(null);
     const trimmedRepo = repo.trim() || undefined;
-    void loadShadowData(days, repo, shadowTrack(), shadowSource());
+    void loadShadowData(days, repo, currentShadowTrack, currentShadowSource);
+
+    const lbKey = buildCacheKey("/api/leaderboard", {
+      days,
+      repo: trimmedRepo,
+    });
+    const codingKey = buildCacheKey("/api/coding-leaderboard", {
+      days,
+      repo: trimmedRepo,
+    });
+
+    const loadLb = () =>
+      fetchRead(
+        () =>
+          api.GET("/api/leaderboard", {
+            params: {
+              query: {
+                days,
+                repo: trimmedRepo,
+              },
+            },
+          }),
+        "Could not load leaderboard telemetry.",
+      );
+
+    const loadCoding = () =>
+      fetchRead(
+        () =>
+          api.GET("/api/coding-leaderboard", {
+            params: {
+              query: {
+                days,
+                repo: trimmedRepo,
+              },
+            },
+          }),
+        "Could not load coding profile leaderboard.",
+      );
+
     try {
+      const cache = offline.cache();
+      if (!cache) {
+        const [lbRes, codingRes] = await Promise.all([loadLb(), loadCoding()]);
+        if (seq !== arenaLoadSeq) return;
+        if (lbRes.data !== undefined && codingRes.data !== undefined) {
+          setLeaderboard(lbRes.data);
+          setCodingBoard(codingRes.data);
+          return;
+        }
+        setLeaderboard(lbRes.data ?? null);
+        setCodingBoard(codingRes.data ?? null);
+        if (lbRes.offline || codingRes.offline || !currentOnline) {
+          setArenaUncachedNotice(
+            "This filter combination is not cached on this device yet. Reconnect to load it.",
+          );
+        } else {
+          setArenaError(
+            lbRes.error ??
+              codingRes.error ??
+              "Could not load leaderboard telemetry.",
+          );
+        }
+        return;
+      }
+
       const [lbRes, codingRes] = await Promise.all([
-        api.GET("/api/leaderboard", {
-          params: {
-            query: {
-              days,
-              repo: trimmedRepo,
-            },
-          },
+        cache.swr<Leaderboard>(lbKey, loadLb, (data) => {
+          if (seq !== arenaLoadSeq) return;
+          setLeaderboard(data);
+          setArenaError(null);
+          setArenaUncachedNotice(null);
         }),
-        api.GET("/api/coding-leaderboard", {
-          params: {
-            query: {
-              days,
-              repo: trimmedRepo,
-            },
-          },
+        cache.swr<CodingLeaderboard>(codingKey, loadCoding, (data) => {
+          if (seq !== arenaLoadSeq) return;
+          setCodingBoard(data);
         }),
       ]);
       if (seq !== arenaLoadSeq) return;
-      if (lbRes.error || !lbRes.data) {
-        setLeaderboard(null);
-        setCodingBoard(null);
-        setArenaError(
-          lbRes.error?.error ?? "Could not load leaderboard telemetry.",
-        );
-        return;
+
+      if (lbRes.data === null || codingRes.data === null) {
+        if (lbRes.data === null) setLeaderboard(null);
+        if (codingRes.data === null) setCodingBoard(null);
+        if (lbRes.offline || codingRes.offline || !currentOnline) {
+          setArenaUncachedNotice(
+            "This filter combination is not cached on this device yet. Reconnect to load it.",
+          );
+        } else {
+          setArenaError(
+            lbRes.error ??
+              codingRes.error ??
+              "Could not load leaderboard telemetry.",
+          );
+        }
       }
-      if (codingRes.error || !codingRes.data) {
-        setLeaderboard(null);
-        setCodingBoard(null);
-        setArenaError(
-          codingRes.error?.error ??
-            "Could not load coding profile leaderboard.",
-        );
-        return;
-      }
-      setLeaderboard(lbRes.data);
-      setCodingBoard(codingRes.data);
-    } catch {
-      if (seq !== arenaLoadSeq) return;
-      setLeaderboard(null);
-      setCodingBoard(null);
-      setArenaError("Could not reach the server to load arena telemetry.");
     } finally {
       if (seq === arenaLoadSeq) {
         setArenaLoading(false);
@@ -182,9 +342,22 @@ export function AppShell(props: { user: User }) {
     }
   }
 
-  onSettled(() => {
-    void loadArenaData();
-  });
+  createEffect(
+    () => ({ ready: offline.ready(), online: offline.online() }),
+    (state) => {
+      const wasOnline = currentOnline;
+      currentOnline = state.online;
+      if (!state.ready) return;
+      if (!initializedRead) {
+        initializedRead = true;
+        void loadArenaData(currentDays, currentRepo);
+        return;
+      }
+      if (state.online && !wasOnline) {
+        void loadArenaData(currentDays, currentRepo);
+      }
+    },
+  );
 
   const reviewCards = createMemo<ModelScorecard[]>(() =>
     (leaderboard()?.models ?? []).filter(
@@ -211,17 +384,19 @@ export function AppShell(props: { user: User }) {
   );
 
   function handleShadowTrackChange(next: ShadowTrackFilter) {
+    currentShadowTrack = next;
     setShadowTrack(next);
-    void loadShadowData(daysWindow(), repoFilter(), next, shadowSource());
+    void loadShadowData(currentDays, currentRepo, next, currentShadowSource);
   }
 
   function handleShadowSourceChange(next: ShadowSourceFilter) {
+    currentShadowSource = next;
     setShadowSource(next);
-    void loadShadowData(daysWindow(), repoFilter(), shadowTrack(), next);
+    void loadShadowData(currentDays, currentRepo, currentShadowTrack, next);
   }
 
-
-  async function handleLogout() {
+  async function performLogout() {
+    setConfirmLogout(false);
     setLogoutError(null);
     const result = await auth.logout();
     if (result.error) {
@@ -229,25 +404,51 @@ export function AppShell(props: { user: User }) {
     }
   }
 
+  async function handleLogoutClick() {
+    setLogoutError(null);
+    const outbox = offline.outbox();
+    try {
+      await outbox?.reloadFromStorage();
+    } catch {
+      // Storage read failed; proceed with current snapshot so sign-out is never blocked.
+    }
+    const snap = outbox?.getSnapshot();
+    const durableUnsynced =
+      (snap?.pendingCount ?? 0) + (snap?.attentionCount ?? 0);
+    if (durableUnsynced > 0) {
+      setConfirmLogout(true);
+      return;
+    }
+    await performLogout();
+  }
+
   async function loadTokens() {
     const seq = ++tokenLoadSeq;
     setTokenError(null);
     try {
-      const { data, error } = await api.GET("/api/tokens");
+      const { data, error, response } = await api.GET("/api/tokens");
       if (seq !== tokenLoadSeq) return;
-      if (error || !data) {
-        setTokenError(
-          error?.error ?? "Could not load personal access tokens.",
-        );
+      if (response?.ok && data && !error) {
+        offline.markOnline();
+        setTokens(data);
+        setTokensLoaded(true);
         return;
       }
-      setTokens(data);
-      setTokensLoaded(true);
+      const kind = classifyApiFailure(response);
+      if (kind === "cf_access") {
+        auth.markCfAccessExpired();
+        return;
+      }
+      if (kind === "unauthorized") {
+        auth.markUnauthorized();
+        return;
+      }
+      setTokenError(
+        error?.error ?? "Could not load personal access tokens.",
+      );
     } catch {
       if (seq !== tokenLoadSeq) return;
-      setTokenError(
-        "Could not reach the server to load personal access tokens.",
-      );
+      offline.markOffline();
     }
   }
 
@@ -263,17 +464,31 @@ export function AppShell(props: { user: User }) {
     e.preventDefault();
     const trimmed = tokenName().trim();
     if (!trimmed) return;
+    if (!currentOnline) {
+      setTokenError("Reconnect to mint a personal access token.");
+      return;
+    }
 
     setCreating(true);
     setTokenError(null);
     try {
-      const { data, error } = await api.POST("/api/tokens", {
+      const { data, error, response } = await api.POST("/api/tokens", {
         body: { name: trimmed },
       });
+      const kind = classifyApiFailure(response);
+      if (kind === "cf_access") {
+        auth.markCfAccessExpired();
+        return;
+      }
+      if (kind === "unauthorized") {
+        auth.markUnauthorized();
+        return;
+      }
       if (error || !data) {
         setTokenError(error?.error ?? "Could not create token.");
         return;
       }
+      offline.markOnline();
       setCreatedToken(data);
       setTokenName("");
       setTokens((prev) => [
@@ -298,15 +513,29 @@ export function AppShell(props: { user: User }) {
   }
 
   async function handleRevokeToken(id: string) {
+    if (!currentOnline) {
+      setTokenError("Reconnect to revoke a personal access token.");
+      return;
+    }
     setTokenError(null);
     try {
-      const { error } = await api.DELETE("/api/tokens/{id}", {
+      const { error, response } = await api.DELETE("/api/tokens/{id}", {
         params: { path: { id } },
       });
+      const kind = classifyApiFailure(response);
+      if (kind === "cf_access") {
+        auth.markCfAccessExpired();
+        return;
+      }
+      if (kind === "unauthorized") {
+        auth.markUnauthorized();
+        return;
+      }
       if (error) {
         setTokenError(error.error);
         return;
       }
+      offline.markOnline();
       ++tokenLoadSeq;
       setTokens((prev) => prev.filter((item) => item.id !== id));
       if (createdToken()?.id === id) {
@@ -318,13 +547,19 @@ export function AppShell(props: { user: User }) {
   }
 
   function handleDaysChange(nextDays: number) {
+    currentDays = nextDays;
     setDaysWindow(nextDays);
-    void loadArenaData(nextDays, repoFilter());
+    void loadArenaData(nextDays, currentRepo);
+  }
+
+  function handleRepoInput(nextRepo: string) {
+    currentRepo = nextRepo;
+    setRepoFilter(nextRepo);
   }
 
   function handleFilterSubmit(e: SubmitEvent) {
     e.preventDefault();
-    void loadArenaData(daysWindow(), repoFilter());
+    void loadArenaData(currentDays, currentRepo);
   }
 
   const displayName = () => props.user.name || props.user.email;
@@ -346,7 +581,8 @@ export function AppShell(props: { user: User }) {
             <button
               type="button"
               class="btn btn-secondary"
-              onClick={() => void handleLogout()}
+              disabled={!offline.ready()}
+              onClick={() => void handleLogoutClick()}
             >
               Sign out
             </button>
@@ -355,6 +591,34 @@ export function AppShell(props: { user: User }) {
       </header>
 
       <main class="main-container">
+        <OfflineStatusBar />
+
+        <Show when={confirmLogout()}>
+          <div class="alert-warning alert-bar" role="alert">
+            <span>
+              You have {unsyncedCount()} unsynced{" "}
+              {unsyncedCount() === 1 ? "change" : "changes"} on this device.
+              Signing out will discard {unsyncedCount() === 1 ? "it" : "them"}.
+            </span>
+            <div class="alert-actions">
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                onClick={() => void performLogout()}
+              >
+                Discard &amp; sign out
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => setConfirmLogout(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </Show>
+
         <Show when={logoutError()}>
           {(msg) => (
             <div class="alert-error" role="alert">
@@ -403,7 +667,7 @@ export function AppShell(props: { user: User }) {
                   type="text"
                   placeholder="All repos (e.g. owner/repo)"
                   value={repoFilter()}
-                  onInput={(e) => setRepoFilter(e.currentTarget.value)}
+                  onInput={(e) => handleRepoInput(e.currentTarget.value)}
                 />
               </div>
 
@@ -454,6 +718,14 @@ export function AppShell(props: { user: User }) {
             <div class="alert-error" role="alert">
               {msg()}
             </div>
+          )}
+        </Show>
+
+        <Show when={arenaUncachedNotice()}>
+          {(msg) => (
+            <p class="cache-hint" role="status">
+              {msg()}
+            </p>
           )}
         </Show>
 
@@ -776,6 +1048,14 @@ export function AppShell(props: { user: User }) {
                     <div class="alert-error" role="alert">
                       {msg()}
                     </div>
+                  )}
+                </Show>
+
+                <Show when={shadowUncachedNotice()}>
+                  {(msg) => (
+                    <p class="cache-hint" role="status">
+                      {msg()}
+                    </p>
                   )}
                 </Show>
 
@@ -1227,6 +1507,13 @@ export function AppShell(props: { user: User }) {
               personal access token below for <code>model-arena-mcp</code>.
             </p>
 
+            <Show when={!offline.online()}>
+              <div class="alert-info" role="status">
+                You are offline. Reconnect to mint or revoke personal access
+                tokens.
+              </div>
+            </Show>
+
             <Show when={tokenError()}>
               {(msg) => (
                 <div class="alert-error" role="alert">
@@ -1270,7 +1557,7 @@ export function AppShell(props: { user: User }) {
               <button
                 class="btn btn-primary"
                 type="submit"
-                disabled={creating()}
+                disabled={creating() || !offline.online()}
               >
                 {creating() ? "Minting..." : "Mint token"}
               </button>
@@ -1299,6 +1586,7 @@ export function AppShell(props: { user: User }) {
                       <button
                         type="button"
                         class="btn btn-danger"
+                        disabled={!offline.online()}
                         onClick={() => void handleRevokeToken(tok.id)}
                       >
                         Revoke

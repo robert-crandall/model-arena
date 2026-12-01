@@ -4,7 +4,7 @@ use std::time::Duration;
 use app::config::{Config, healthcheck_url_from_env};
 use app::db::connect_and_migrate;
 use app::routes::{AppState, ErrorBody, build_router};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_embed::Embed;
@@ -126,7 +126,7 @@ async fn serve_spa(uri: Uri) -> Response {
         } else {
             "no-cache"
         };
-        return (
+        let mut resp = (
             StatusCode::OK,
             [
                 (
@@ -139,6 +139,11 @@ async fn serve_spa(uri: Uri) -> Response {
             asset.data.into_owned(),
         )
             .into_response();
+        if path == "sw.js" {
+            resp.headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        }
+        return resp;
     }
 
     // Dotted paths that missed WebAssets are missing static files, not SPA routes.
@@ -187,5 +192,110 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_spa_has_valid_pwa_manifest() {
+        let index = WebAssets::get("index.html").expect("index.html embedded");
+        let html = std::str::from_utf8(index.data.as_ref()).expect("index.html UTF-8");
+        assert!(
+            html.contains(
+                r#"rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials""#
+            ),
+            "index.html must link /manifest.webmanifest with use-credentials"
+        );
+        assert!(
+            html.contains(r#"name="apple-mobile-web-app-capable" content="yes""#),
+            "index.html must declare apple-mobile-web-app-capable"
+        );
+
+        let manifest_asset =
+            WebAssets::get("manifest.webmanifest").expect("manifest.webmanifest embedded");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(manifest_asset.data.as_ref()).expect("valid manifest JSON");
+        assert_eq!(manifest["name"].as_str(), Some("Model Arena"));
+        assert_eq!(manifest["display"].as_str(), Some("standalone"));
+        assert_eq!(manifest["start_url"].as_str(), Some("/"));
+
+        let icons = manifest["icons"]
+            .as_array()
+            .expect("manifest must declare icons");
+        assert!(!icons.is_empty(), "manifest must declare at least one icon");
+        for icon in icons {
+            let src = icon["src"]
+                .as_str()
+                .expect("icon src")
+                .trim_start_matches('/');
+            assert!(
+                WebAssets::get(src).is_some(),
+                "manifest icon {src} missing from embedded build"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_spa_serves_manifest_and_service_worker_with_expected_headers() {
+        let manifest = serve_spa(Uri::from_static("/manifest.webmanifest")).await;
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(
+            manifest.headers()[CONTENT_TYPE],
+            "application/manifest+json"
+        );
+        assert_eq!(manifest.headers()[CACHE_CONTROL], "no-cache");
+
+        let icon = serve_spa(Uri::from_static("/icon.svg")).await;
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(icon.headers()[CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(icon.headers()[CACHE_CONTROL], "no-cache");
+
+        let missing = serve_spa(Uri::from_static("/missing-icon.svg")).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let sw = serve_spa(Uri::from_static("/sw.js")).await;
+        assert_eq!(sw.status(), StatusCode::OK);
+        let sw_ct = sw.headers()[CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            sw_ct.contains("javascript"),
+            "expected javascript content-type for /sw.js, got {sw_ct}"
+        );
+        assert_eq!(sw.headers()[CACHE_CONTROL], "no-cache");
+        assert_eq!(sw.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn embedded_service_worker_is_classic_script_with_complete_precache_list() {
+        let sw_asset = WebAssets::get("sw.js").expect("sw.js embedded in web/build");
+        let sw = std::str::from_utf8(sw_asset.data.as_ref()).expect("sw.js UTF-8");
+        assert!(
+            !sw.lines()
+                .any(|line| line.trim_start().starts_with("import ")
+                    || line.trim_start().starts_with("export ")),
+            "sw.js must be a classic script without ESM import/export statements"
+        );
+        assert!(
+            sw.contains("BUILD_HASH"),
+            "sw.js must embed a content build hash"
+        );
+        assert!(
+            sw.contains("PRECACHE_INTEGRITY"),
+            "sw.js must embed per-asset integrity hashes"
+        );
+        for expected in [
+            "\"/index.html\"",
+            "\"/manifest.webmanifest\"",
+            "\"/icon.svg\"",
+            "\"/theme.js\"",
+            "\"/assets/",
+        ] {
+            assert!(
+                sw.contains(expected),
+                "sw.js precache manifest must include {expected}"
+            );
+        }
     }
 }

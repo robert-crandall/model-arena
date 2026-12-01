@@ -1,19 +1,23 @@
-import { Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
 import { AuthProvider, useAuth } from "./lib/auth";
 
 function RootContent() {
   const auth = useAuth();
+  const signedInList = () => {
+    const u = auth.user();
+    return u ? [u] : [];
+  };
 
   return (
     <Show
       when={auth.ready()}
       fallback={<div class="status-center">Loading workspace...</div>}
     >
-      <Show when={auth.user()} fallback={<AuthScreen />}>
+      <For each={signedInList()} keyed={(u) => u.id} fallback={<AuthScreen />}>
         {(signedInUser) => <AppShell user={signedInUser()} />}
-      </Show>
+      </For>
     </Show>
   );
 }

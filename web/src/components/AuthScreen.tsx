@@ -1,5 +1,11 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, onSettled, Show } from "solid-js";
 import { useAuth } from "../lib/auth";
+import {
+  confirmDiscardInMemoryOutbox,
+  isSwUpdateReady,
+  subscribeSwUpdate,
+  triggerSwUpdate,
+} from "../lib/offline/store";
 import { ThemePicker } from "./ThemePicker";
 
 export function AuthScreen() {
@@ -10,6 +16,13 @@ export function AuthScreen() {
   const [password, setPassword] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
+  const [swUpdateReady, setSwUpdateReady] = createSignal(isSwUpdateReady());
+
+  onSettled(() => {
+    const unsub = subscribeSwUpdate(() => setSwUpdateReady(true));
+    if (isSwUpdateReady()) setSwUpdateReady(true);
+    return unsub;
+  });
 
   function switchMode(next: "login" | "register") {
     setMode(next);
@@ -69,6 +82,33 @@ export function AuthScreen() {
               {msg()}
             </div>
           )}
+        </Show>
+
+        <Show when={swUpdateReady()}>
+          <div class="alert-info alert-bar">
+            <span>A newer version is ready.</span>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              onClick={() => triggerSwUpdate()}
+            >
+              Reload
+            </button>
+          </div>
+        </Show>
+
+        <Show when={auth.cfAccessExpired()}>
+          <a
+            href="/api/auth/reauth"
+            class="btn btn-primary btn-full"
+            onClick={(e) => {
+              if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                e.preventDefault();
+              }
+            }}
+          >
+            Sign in with Cloudflare Access
+          </a>
         </Show>
 
         <form class="stack-form" onSubmit={(e) => void handleSubmit(e)}>

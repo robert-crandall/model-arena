@@ -50,6 +50,15 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **Semantic theme tokens only**: Define colors in `web/src/themes.css` and reference semantic CSS variables in `web/src/app.css`. Never hardcode hex palettes inside components.
 - **Zero-FOUC theme switching**: `web/public/theme.js` owns `window.appTheme` (`system`, `light`, `dark`); UI controls call `window.appTheme` instead of duplicating `localStorage` logic.
 
+## Offline Capabilities & Sync Architecture
+
+- **Build-time Service Worker (`web/vite.config.ts` -> `web/build/sw.js`)**: `web/src/lib/offline/sw-core.ts` is import-free, unit-tested in Vitest, and emitted as a classic script IIFE at `web/build/sw.js` with a content SHA-256 `BUILD_HASH` and per-asset `PRECACHE_INTEGRITY` hashes covering `index.html`, emitted `assets/*`, and every static file in `web/public/`. Navigations and precached assets serve from the active versioned cache (`model-arena-shell-`); `/api/*`, `/healthz`, `/sw.js`, and `/cdn-cgi/*` always bypass the Service Worker. New deploys stage in `waiting` and surface a calm **Reload** button via `OfflineStatusBar`.
+- **Offline-aware Auth (`web/src/lib/auth.tsx`)**: Hydrates synchronously from `localStorage` (`model-arena:auth:v1`) so cold-launching an installed PWA offline stays inside `AppShell`. Background revalidation preserves cached identity on `TypeError` or `5xx`, surfaces Cloudflare Access `opaqueredirect` without wiping unsynced changes, clears auth + `read_cache` (preserving `outbox`) on real `401` or user switch, and deletes the user's IndexedDB database on explicit sign-out (prompting for confirmation when unsynced changes exist).
+- **IndexedDB Parameterized Read Cache & Ordered Lane Outbox (`web/src/lib/offline/`)**:
+  - `AppShell` uses `OfflineReadCache` (`buildCacheKey` + `swr`) for `/api/leaderboard`, `/api/coding-leaderboard` (`{ days, repo }`), and `/api/shadow-leaderboard` (`{ days, repo, track, championSource }`), serving cached leaderboards immediately offline and showing a subtle note only when a never-cached filter combination is requested offline.
+  - Personal access token management (mint/revoke) remains online-only with clear offline feedback.
+- **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0005_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`, returns `422` on payload mismatch, `503` (`Retry-After: 1`) on concurrent in-flight duplicates, and `409` (`idempotency-outcome: indeterminate`) on timed-out/panicked claims.
+
 ## Commands
 
 - `make init MODULE=github.com/you/app NAME="My App"` - rename all template references for a new project.
