@@ -425,6 +425,16 @@ pub async fn idempotency_middleware(
         };
         let status = response.status();
 
+        if response
+            .headers()
+            .get(IDEMPOTENCY_OUTCOME_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some("indeterminate")
+        {
+            store_indeterminate_fenced(&pool, user_id, &task_key, claim_token).await;
+            return response;
+        }
+
         if !should_cache_status(status) {
             release_claim(&pool, user_id, &task_key, claim_token).await;
             return response;

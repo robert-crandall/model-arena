@@ -837,7 +837,7 @@ pub async fn select_panel(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit panel selection");
-        ApiError::internal("failed to select panel")
+        ApiError::indeterminate("failed to select panel")
     })?;
 
     Ok(out)

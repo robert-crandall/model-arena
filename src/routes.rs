@@ -49,6 +49,7 @@ pub struct ErrorBody {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    pub indeterminate: bool,
 }
 
 impl ApiError {
@@ -56,6 +57,7 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -63,6 +65,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -70,6 +73,7 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -77,6 +81,7 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -84,6 +89,7 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -91,6 +97,7 @@ impl ApiError {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: msg.into(),
+            indeterminate: false,
         }
     }
 
@@ -98,19 +105,37 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: msg.into(),
+            indeterminate: false,
+        }
+    }
+
+    pub fn indeterminate(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg.into(),
+            indeterminate: true,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut resp = (
             self.status,
             Json(ErrorBody {
                 error: self.message,
             }),
         )
-            .into_response()
+            .into_response();
+        if self.indeterminate {
+            resp.headers_mut().insert(
+                axum::http::header::HeaderName::from_static(
+                    crate::idempotency::IDEMPOTENCY_OUTCOME_HEADER,
+                ),
+                axum::http::HeaderValue::from_static("indeterminate"),
+            );
+        }
+        resp
     }
 }
 

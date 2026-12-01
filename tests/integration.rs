@@ -3160,6 +3160,11 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
                         if mode == "panic" {
                             panic!("simulated handler panic after partial work");
                         }
+                        if mode == "ambiguous_commit" {
+                            return axum::response::IntoResponse::into_response(
+                                app::routes::ApiError::indeterminate("commit acknowledgement lost"),
+                            );
+                        }
                         if mode == "slow_ok" {
                             tokio::time::sleep(Duration::from_millis(120)).await;
                         }
@@ -3169,14 +3174,14 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
                             "server_error" => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                             _ => axum::http::StatusCode::CREATED,
                         };
-                        (
+                        axum::response::IntoResponse::into_response((
                             status,
                             Json(json!({
                                 "call": n,
                                 "userId": user.id,
                                 "title": body["title"],
                             })),
-                        )
+                        ))
                     }
                 },
             ),
@@ -3477,6 +3482,43 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         Some("indeterminate")
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
+
+    // 9b. Ambiguous commit errors (ApiError::indeterminate) persist an indeterminate receipt so retries return 409 without re-executing.
+    let key_ambiguous = "mut-key-ambiguous-commit";
+    let calls_before_ambiguous = calls.load(Ordering::SeqCst);
+    let ambiguous_resp = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_ambiguous)
+        .json(&json!({ "mode": "ambiguous_commit", "title": "Lost commit ack" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        ambiguous_resp
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_ambiguous + 1);
+
+    let ambiguous_replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_ambiguous)
+        .json(&json!({ "mode": "ambiguous_commit", "title": "Lost commit ack" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        ambiguous_replay
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_ambiguous + 1);
 
     // 10. GET /api/auth/reauth redirects back to / without following redirects.
     let no_redirect = reqwest::Client::builder()

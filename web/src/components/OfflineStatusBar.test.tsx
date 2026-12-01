@@ -952,4 +952,117 @@ describe("Offline AuthProvider, OfflineStatusBar & cached Model Arena views", ()
     expect(codingCalls).toBe(1);
     expect(shadowCalls).toBe(1);
   });
+
+  it("ignores delayed 401 from an earlier session after a new login", async () => {
+    let signedInUser: User | null = DEMO_USER;
+    let resolveDelayedLeaderboard!: (resp: Response) => void;
+    let firstLeaderboardHeld = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return signedInUser
+          ? jsonResp(signedInUser)
+          : jsonResp({ error: "authentication required" }, 401);
+      }
+      if (url.pathname === "/api/auth/logout") {
+        signedInUser = null;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/api/auth/login") {
+        signedInUser = DEMO_USER;
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/leaderboard" && !firstLeaderboardHeld) {
+        firstLeaderboardHeld = true;
+        return new Promise<Response>((resolve) => {
+          resolveDelayedLeaderboard = resolve;
+        });
+      }
+      const arena = emptyArenaResp(url.pathname);
+      if (arena) return arena;
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(firstLeaderboardHeld).toBe(true);
+    });
+
+    // Sign out while the first session's /api/leaderboard request is still in flight.
+    const signOutBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Sign out",
+    )!;
+    signOutBtn.click();
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    // Sign back in to create a fresh session epoch.
+    const emailInput = host.querySelector("#auth-email") as HTMLInputElement;
+    const passwordInput = host.querySelector("#auth-password") as HTMLInputElement;
+    emailInput.value = DEMO_USER.email;
+    emailInput.dispatchEvent(new Event("input", { bubbles: true }));
+    passwordInput.value = "correct-horse-battery";
+    passwordInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    host
+      .querySelector("form")!
+      .dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Ready for Model Arena");
+    });
+
+    // Now the stale request from the prior session resolves with 401: new session must survive.
+    resolveDelayedLeaderboard(jsonResp({ error: "session expired" }, 401));
+    await new Promise((r) => setTimeout(r, 40));
+    flush();
+    expect(host.querySelector("h1")?.textContent).toBe("Ready for Model Arena");
+    expect(localStorage.getItem("model-arena:auth:v1")).not.toBeNull();
+  });
+
+  it("shows uncached offline notice when an unverified cold launch detects offline after initial cache check", async () => {
+    localStorage.setItem(
+      "model-arena:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+      }),
+    );
+
+    let rejectMe!: (err: unknown) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/auth/me") {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectMe = reject;
+        });
+      }
+      throw new TypeError("Failed to fetch");
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    // Wait so initial unverified cache check finishes while navigator.onLine is still true.
+    await new Promise((r) => setTimeout(r, 30));
+    flush();
+
+    // Now /api/auth/me rejects as unreachable -> uncached notice must appear without network reads.
+    rejectMe(new TypeError("Failed to fetch"));
+    await waitFor(() => {
+      expect(host.textContent).toContain(
+        "This filter combination is not cached on this device yet.",
+      );
+    });
+  });
 });

@@ -80,8 +80,9 @@ export interface AuthStore {
   user: Accessor<User | null>;
   registrationOpen: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
-  markCfAccessExpired: () => void;
-  markUnauthorized: () => void;
+  sessionEpoch: () => number;
+  markCfAccessExpired: (expectedEpoch?: number) => void;
+  markUnauthorized: (expectedEpoch?: number) => void;
   revalidate: () => Promise<void>;
   login: (input: LoginRequest) => Promise<{ error?: string }>;
   register: (input: RegisterRequest) => Promise<{ error?: string }>;
@@ -107,6 +108,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let currentUser: User | null = initialSnapshot?.user ?? null;
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let authGeneration = 0;
+  let currentSessionEpoch = 0;
   let authChannel: BroadcastChannel | null = null;
 
   function persistIfSignedIn() {
@@ -123,6 +125,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
       // User switched on a shared device: drop previous read cache only so
       // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
+      currentSessionEpoch += 1;
+    } else if (!prevId && next) {
+      currentSessionEpoch += 1;
     }
     currentUser = next;
     setUserSignal(next);
@@ -150,6 +155,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
+    currentSessionEpoch += 1;
     const prevId = currentUser?.id ?? null;
     if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
       clearAuthSnapshot();
@@ -168,12 +174,18 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
   }
 
-  function markCfAccessExpired() {
+  function markCfAccessExpired(expectedEpoch?: number) {
+    if (expectedEpoch !== undefined && expectedEpoch !== currentSessionEpoch) {
+      return;
+    }
     setVerified(false);
     setCfAccessExpired(true);
   }
 
-  function markUnauthorized() {
+  function markUnauthorized(expectedEpoch?: number) {
+    if (expectedEpoch !== undefined && expectedEpoch !== currentSessionEpoch) {
+      return;
+    }
     handleUnauthorized(false);
   }
 
@@ -329,6 +341,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       return { error: "Could not reach the server to sign out." };
     }
     authGeneration += 1;
+    currentSessionEpoch += 1;
     clearAuthSnapshot();
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
@@ -356,6 +369,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     user,
     registrationOpen,
     cfAccessExpired,
+    sessionEpoch: () => currentSessionEpoch,
     markCfAccessExpired,
     markUnauthorized,
     revalidate: refreshBootstrap,

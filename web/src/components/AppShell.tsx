@@ -62,6 +62,7 @@ function formatModelLabel(model: string, effort?: string): string {
 
 export function AppShell(props: { user: User }) {
   const auth = useAuth();
+  const mountEpoch = auth.sessionEpoch();
 
   return (
     <OfflineProvider
@@ -69,9 +70,9 @@ export function AppShell(props: { user: User }) {
       verified={auth.verified()}
       cfAccessExpired={auth.cfAccessExpired()}
       onRevalidate={() => auth.revalidate()}
-      onUnauthorized={() => auth.markUnauthorized()}
+      onUnauthorized={() => auth.markUnauthorized(mountEpoch)}
       onUserMismatch={() => void auth.revalidate()}
-      onCloudflareAccessExpired={() => auth.markCfAccessExpired()}
+      onCloudflareAccessExpired={() => auth.markCfAccessExpired(mountEpoch)}
     >
       <AppShellContent user={props.user} />
     </OfflineProvider>
@@ -136,6 +137,7 @@ function AppShellContent(props: { user: User }) {
     }>,
     fallbackError: string,
   ): Promise<{ data?: T; offline?: boolean; error?: string }> {
+    const epoch = auth.sessionEpoch();
     try {
       const res = await run();
       if (res.response?.ok && res.data !== undefined && !res.error) {
@@ -144,11 +146,11 @@ function AppShellContent(props: { user: User }) {
       }
       const kind = classifyApiFailure(res.response);
       if (kind === "cf_access") {
-        auth.markCfAccessExpired();
+        auth.markCfAccessExpired(epoch);
         return { offline: true, error: res.error?.error ?? fallbackError };
       }
       if (kind === "unauthorized") {
-        auth.markUnauthorized();
+        auth.markUnauthorized(epoch);
         return { error: res.error?.error ?? fallbackError };
       }
       if (kind === "offline") {
@@ -393,7 +395,11 @@ function AppShellContent(props: { user: User }) {
   createEffect(
     () => offline.online(),
     (isOnline) => {
+      const wasOnline = currentOnline;
       currentOnline = isOnline;
+      if (!isOnline && wasOnline && initializedRead && !currentVerified) {
+        void loadArenaData(currentDays, currentRepo);
+      }
     },
   );
 
@@ -497,6 +503,7 @@ function AppShellContent(props: { user: User }) {
 
   async function loadTokens() {
     const seq = ++tokenLoadSeq;
+    const epoch = auth.sessionEpoch();
     setTokenError(null);
     try {
       const { data, error, response } = await api.GET("/api/tokens");
@@ -509,11 +516,11 @@ function AppShellContent(props: { user: User }) {
       }
       const kind = classifyApiFailure(response);
       if (kind === "cf_access") {
-        auth.markCfAccessExpired();
+        auth.markCfAccessExpired(epoch);
         return;
       }
       if (kind === "unauthorized") {
-        auth.markUnauthorized();
+        auth.markUnauthorized(epoch);
         return;
       }
       setTokenError(
@@ -542,6 +549,7 @@ function AppShellContent(props: { user: User }) {
       return;
     }
 
+    const epoch = auth.sessionEpoch();
     setCreating(true);
     setTokenError(null);
     try {
@@ -550,11 +558,11 @@ function AppShellContent(props: { user: User }) {
       });
       const kind = classifyApiFailure(response);
       if (kind === "cf_access") {
-        auth.markCfAccessExpired();
+        auth.markCfAccessExpired(epoch);
         return;
       }
       if (kind === "unauthorized") {
-        auth.markUnauthorized();
+        auth.markUnauthorized(epoch);
         return;
       }
       if (error || !data) {
@@ -590,6 +598,7 @@ function AppShellContent(props: { user: User }) {
       setTokenError("Reconnect to revoke a personal access token.");
       return;
     }
+    const epoch = auth.sessionEpoch();
     setTokenError(null);
     try {
       const { error, response } = await api.DELETE("/api/tokens/{id}", {
@@ -597,11 +606,11 @@ function AppShellContent(props: { user: User }) {
       });
       const kind = classifyApiFailure(response);
       if (kind === "cf_access") {
-        auth.markCfAccessExpired();
+        auth.markCfAccessExpired(epoch);
         return;
       }
       if (kind === "unauthorized") {
-        auth.markUnauthorized();
+        auth.markUnauthorized(epoch);
         return;
       }
       if (error) {
