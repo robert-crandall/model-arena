@@ -1065,4 +1065,74 @@ describe("Offline AuthProvider, OfflineStatusBar & cached Model Arena views", ()
       );
     });
   });
+
+  it("gates personal access token fetches and mutations until identity verification succeeds", async () => {
+    localStorage.setItem(
+      "model-arena:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+      }),
+    );
+
+    let resolveMe!: (resp: Response) => void;
+    let tokenGets = 0;
+    let tokenPosts = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return new Promise<Response>((resolve) => {
+          resolveMe = resolve;
+        });
+      }
+      if (url.pathname === "/api/tokens" && req.method === "GET") {
+        tokenGets += 1;
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/tokens" && req.method === "POST") {
+        tokenPosts += 1;
+        return jsonResp({ error: "unexpected" }, 500);
+      }
+      const arena = emptyArenaResp(url.pathname);
+      if (arena) return arena;
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    const details = host.querySelector("details.disclosure") as HTMLDetailsElement;
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    flush();
+
+    const mintBtn = details.querySelector(
+      'button[type="submit"]',
+    ) as HTMLButtonElement;
+    expect(mintBtn.disabled).toBe(true);
+
+    const tokenInput = details.querySelector("#new-token-name") as HTMLInputElement;
+    tokenInput.value = "unverified-attempt";
+    tokenInput.dispatchEvent(new Event("input", { bubbles: true }));
+    details
+      .querySelector("form")!
+      .dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(tokenGets).toBe(0);
+    expect(tokenPosts).toBe(0);
+
+    // Once /api/auth/me confirms DEMO_USER, the open disclosure loads tokens and enables minting.
+    resolveMe(jsonResp(DEMO_USER));
+    await waitFor(() => {
+      expect(tokenGets).toBe(1);
+      expect(mintBtn.disabled).toBe(false);
+    });
+  });
 });

@@ -753,7 +753,7 @@ pub async fn record_shadow_bout(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit shadow bout");
-        ApiError::internal("failed to record shadow bout")
+        ApiError::indeterminate("failed to record shadow bout")
     })?;
 
     Ok(RecordedShadowBoutOutput {

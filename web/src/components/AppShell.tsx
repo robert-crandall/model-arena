@@ -126,6 +126,7 @@ function AppShellContent(props: { user: User }) {
   let currentVerified = auth.verified();
   let prevVerified = false;
   let initializedRead = false;
+  let tokensPanelOpen = false;
 
   const unsyncedCount = () => offline.pendingCount() + offline.attentionCount();
 
@@ -420,6 +421,9 @@ function AppShellContent(props: { user: User }) {
       if (state.verified && !prevVerified) {
         prevVerified = state.verified;
         void loadArenaData(currentDays, currentRepo);
+        if (tokensPanelOpen) {
+          void loadTokens();
+        }
         return;
       }
       prevVerified = state.verified;
@@ -502,6 +506,7 @@ function AppShellContent(props: { user: User }) {
   }
 
   async function loadTokens() {
+    if (!currentVerified) return;
     const seq = ++tokenLoadSeq;
     const epoch = auth.sessionEpoch();
     setTokenError(null);
@@ -535,7 +540,8 @@ function AppShellContent(props: { user: User }) {
   function handleDisclosureToggle(
     e: Event & { currentTarget: HTMLDetailsElement },
   ) {
-    if (e.currentTarget.open) {
+    tokensPanelOpen = e.currentTarget.open;
+    if (e.currentTarget.open && currentVerified) {
       void loadTokens();
     }
   }
@@ -544,8 +550,12 @@ function AppShellContent(props: { user: User }) {
     e.preventDefault();
     const trimmed = tokenName().trim();
     if (!trimmed) return;
-    if (!currentOnline) {
-      setTokenError("Reconnect to mint a personal access token.");
+    if (!currentOnline || !currentVerified) {
+      setTokenError(
+        !currentOnline
+          ? "Reconnect to mint a personal access token."
+          : "Verify your session before minting a personal access token.",
+      );
       return;
     }
 
@@ -594,8 +604,12 @@ function AppShellContent(props: { user: User }) {
   }
 
   async function handleRevokeToken(id: string) {
-    if (!currentOnline) {
-      setTokenError("Reconnect to revoke a personal access token.");
+    if (!currentOnline || !currentVerified) {
+      setTokenError(
+        !currentOnline
+          ? "Reconnect to revoke a personal access token."
+          : "Verify your session before revoking a personal access token.",
+      );
       return;
     }
     const epoch = auth.sessionEpoch();
@@ -1599,6 +1613,13 @@ function AppShellContent(props: { user: User }) {
               </div>
             </Show>
 
+            <Show when={offline.online() && !auth.verified()}>
+              <div class="alert-info" role="status">
+                Verifying your session before enabling personal access token
+                controls.
+              </div>
+            </Show>
+
             <Show when={tokenError()}>
               {(msg) => (
                 <div class="alert-error" role="alert">
@@ -1642,7 +1663,7 @@ function AppShellContent(props: { user: User }) {
               <button
                 class="btn btn-primary"
                 type="submit"
-                disabled={creating() || !offline.online()}
+                disabled={creating() || !offline.online() || !auth.verified()}
               >
                 {creating() ? "Minting..." : "Mint token"}
               </button>
@@ -1671,7 +1692,7 @@ function AppShellContent(props: { user: User }) {
                       <button
                         type="button"
                         class="btn btn-danger"
-                        disabled={!offline.online()}
+                        disabled={!offline.online() || !auth.verified()}
                         onClick={() => void handleRevokeToken(tok.id)}
                       >
                         Revoke
