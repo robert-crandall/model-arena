@@ -39,6 +39,31 @@ pub(crate) async fn lock_user_row(
     Ok(())
 }
 
+async fn fetch_roster_rows<'e, E>(
+    executor: E,
+    user_id: Uuid,
+    skill_filter: &str,
+) -> Result<Vec<RosterEntry>, ApiError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_as::<_, RosterEntry>(
+        "SELECT skill, lineage, champion_model, champion_reasoning_effort,
+                backup_model, backup_reasoning_effort, sort_order, enabled, updated_at
+         FROM arena_roster
+         WHERE user_id = $1 AND ($2 = '' OR skill = $2)
+         ORDER BY skill ASC, sort_order ASC, lineage ASC",
+    )
+    .bind(user_id)
+    .bind(skill_filter)
+    .fetch_all(executor)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to query arena roster");
+        ApiError::internal("failed to load model roster")
+    })
+}
+
 pub async fn list_roster(
     pool: &PgPool,
     user_id: Uuid,
@@ -51,21 +76,7 @@ pub async fn list_roster(
         )));
     }
 
-    sqlx::query_as::<_, RosterEntry>(
-        "SELECT skill, lineage, champion_model, champion_reasoning_effort,
-                backup_model, backup_reasoning_effort, sort_order, enabled, updated_at
-         FROM arena_roster
-         WHERE user_id = $1 AND ($2 = '' OR skill = $2)
-         ORDER BY skill ASC, sort_order ASC, lineage ASC",
-    )
-    .bind(user_id)
-    .bind(skill_filter)
-    .fetch_all(pool)
-    .await
-    .map_err(|err| {
-        tracing::error!(?err, "failed to query arena roster");
-        ApiError::internal("failed to load model roster")
-    })
+    fetch_roster_rows(pool, user_id, skill_filter).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -192,12 +203,14 @@ pub async fn replace_roster(
         })?;
     }
 
+    let updated = fetch_roster_rows(&mut *tx, user_id, skill).await?;
+
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit roster update");
-        ApiError::internal("failed to update roster")
+        ApiError::indeterminate("failed to update roster")
     })?;
 
-    list_roster(pool, user_id, Some(skill)).await
+    Ok(updated)
 }
 
 #[derive(sqlx::FromRow)]
@@ -355,7 +368,7 @@ pub async fn start_trial(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit trial");
-        ApiError::internal("failed to start trial")
+        ApiError::indeterminate("failed to start trial")
     })?;
 
     Ok(row.into())
@@ -562,7 +575,7 @@ pub async fn decide_trial(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit trial decision");
-        ApiError::internal("failed to decide trial")
+        ApiError::indeterminate("failed to decide trial")
     })?;
 
     Ok(trial.into())
@@ -837,7 +850,7 @@ pub async fn select_panel(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit panel selection");
-        ApiError::internal("failed to select panel")
+        ApiError::indeterminate("failed to select panel")
     })?;
 
     Ok(out)
@@ -1542,7 +1555,7 @@ pub async fn record_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit record_run");
-        ApiError::internal("failed to record run")
+        ApiError::indeterminate("failed to record run")
     })?;
 
     Ok(RecordedRunOutput {
@@ -1601,7 +1614,7 @@ pub async fn override_candidate(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit override_candidate");
-        ApiError::internal("failed to override candidate")
+        ApiError::indeterminate("failed to override candidate")
     })?;
 
     Ok(OverrideCandidateResponse {
@@ -1865,7 +1878,7 @@ pub async fn record_coding_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit record_coding_run");
-        ApiError::internal("failed to record coding run")
+        ApiError::indeterminate("failed to record coding run")
     })?;
 
     Ok(RecordedCodingRunOutput {
@@ -1940,7 +1953,7 @@ pub async fn override_coding_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit override_coding_run");
-        ApiError::internal("failed to override coding run")
+        ApiError::indeterminate("failed to override coding run")
     })?;
 
     Ok(OverrideCodingRunResponse {
