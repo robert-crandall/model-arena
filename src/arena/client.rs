@@ -25,7 +25,9 @@ impl ApiClientError {
     pub fn is_transient_spoolable(&self) -> bool {
         match self {
             Self::Transport(_) => true,
-            Self::Status { status, .. } => *status >= 500 || *status == 429 || *status == 408,
+            Self::Status { status, .. } => {
+                *status >= 500 || *status == 429 || *status == 408 || (300..400).contains(status)
+            }
         }
     }
 
@@ -392,5 +394,20 @@ async fn read_api_client_error(resp: reqwest::Response) -> ApiClientError {
     ApiClientError::Status {
         status: code,
         message: format!("HTTP {code}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects_are_transient_spoolable_and_not_permanently_rejected() {
+        let redirect = ApiClientError::Status {
+            status: 302,
+            message: "HTTP 302 redirect".to_string(),
+        };
+        assert!(redirect.is_transient_spoolable());
+        assert!(!redirect.is_permanent_client_rejection());
     }
 }

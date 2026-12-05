@@ -168,4 +168,5 @@ volumes:
 ```
 
 - **Production auth default (`FORWARD_AUTH_SECRET` / `CF_ACCESS_*`):** `APP_ENV=production` marks the `model_arena_session` cookie `Secure` and requires either `FORWARD_AUTH_SECRET` (LAN `oauth2-proxy`, recommended default) or `CF_ACCESS_*` (Cloudflare Access) at startup. To explicitly opt a production deployment into standalone email/password auth instead, set `ALLOW_LOCAL_AUTH=true`. In `APP_ENV=development` (or unset), local password auth works out of the box without a proxy.
+- **Upgrading from pre-crate deployments:** `ALLOW_OPEN_REGISTRATION` was removed in `rust-home-server` `v0.1.0`. Startup rejects `ALLOW_OPEN_REGISTRATION=false` when local auth is enabled so existing deployments do not silently reopen sign-ups; migrate production instances to `FORWARD_AUTH_SECRET` or `CF_ACCESS_*`.
 

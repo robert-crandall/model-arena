@@ -36,6 +36,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    let local_auth_enabled =
+        cfg.forward_auth.is_none() && (!cfg.secure_cookies || cfg.allow_local_auth);
+    if local_auth_enabled && legacy_closed_registration_requested() {
+        eprintln!(
+            "configuration error: ALLOW_OPEN_REGISTRATION=false is no longer supported; \
+             configure FORWARD_AUTH_SECRET or CF_ACCESS_* instead of silently reopening registration"
+        );
+        return ExitCode::FAILURE;
+    }
+
     let listen_addr = cfg.listen_addr;
     let pool = match connect_and_migrate_with(
         &cfg.database_url,
@@ -92,6 +102,16 @@ async fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn legacy_closed_registration_requested() -> bool {
+    matches!(
+        std::env::var("ALLOW_OPEN_REGISTRATION")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("false" | "0")
+    )
 }
 
 async fn run_healthcheck() -> ExitCode {

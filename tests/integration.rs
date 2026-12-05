@@ -1046,6 +1046,30 @@ async fn production_mode_without_local_auth_disables_registration_and_login() {
 }
 
 #[tokio::test]
+async fn server_rejects_removed_allow_open_registration_false_under_local_auth() {
+    let server_bin = env!("CARGO_BIN_EXE_model-arena");
+    let output = Command::new(server_bin)
+        .env("DATABASE_URL", "postgres://127.0.0.1:1/unused")
+        .env("APP_ENV", "development")
+        .env("ALLOW_OPEN_REGISTRATION", "false")
+        .env_remove("FORWARD_AUTH_SECRET")
+        .env_remove("CF_ACCESS_TEAM_DOMAIN")
+        .env_remove("CF_ACCESS_AUD")
+        .output()
+        .await
+        .expect("spawn model-arena binary");
+    assert!(
+        !output.status.success(),
+        "expected startup failure when ALLOW_OPEN_REGISTRATION=false under local auth"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ALLOW_OPEN_REGISTRATION=false"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
 async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
     let Some(tdb) = TestDb::setup().await else {
         return;
