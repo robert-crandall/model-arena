@@ -1052,9 +1052,9 @@ async fn server_rejects_removed_allow_open_registration_false_under_local_auth()
         .env("DATABASE_URL", "postgres://127.0.0.1:1/unused")
         .env("APP_ENV", "development")
         .env("ALLOW_OPEN_REGISTRATION", "false")
-        .env_remove("FORWARD_AUTH_SECRET")
-        .env_remove("CF_ACCESS_TEAM_DOMAIN")
-        .env_remove("CF_ACCESS_AUD")
+        .env("FORWARD_AUTH_SECRET", "")
+        .env("CF_ACCESS_TEAM_DOMAIN", "")
+        .env("CF_ACCESS_AUD", "")
         .output()
         .await
         .expect("spawn model-arena binary");
@@ -1067,6 +1067,162 @@ async fn server_rejects_removed_allow_open_registration_false_under_local_auth()
         stderr.contains("ALLOW_OPEN_REGISTRATION=false"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn mcp_token_pat_mode_sends_cf_headers_and_preserves_config_on_failure() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+
+    let seen_headers: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_route = Arc::clone(&seen_headers);
+
+    let app = axum::Router::new().route(
+        "/api/auth/me",
+        get(move |headers: HeaderMap| {
+            let seen = Arc::clone(&seen_for_route);
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let cf_id = headers
+                    .get("cf-access-client-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let cf_secret = headers
+                    .get("cf-access-client-secret")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock()
+                    .unwrap()
+                    .push((auth.clone(), cf_id.clone(), cf_secret.clone()));
+                if auth == "Bearer pat_valid_token" {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "id": Uuid::new_v4(),
+                            "email": "pat@example.com",
+                            "name": "PAT User",
+                            "timezone": "UTC",
+                            "createdAt": "2026-12-05T00:00:00Z",
+                            "updatedAt": "2026-12-05T00:00:00Z"
+                        })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "invalid token" })),
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = temp_dir.path().join("model-arena.json");
+    let mcp_bin = env!("CARGO_BIN_EXE_model-arena-mcp");
+    let base_url = format!("http://{addr}");
+
+    // 1. Valid PAT + CF Access service token verifies via /api/auth/me and writes config.
+    let ok_out = Command::new(mcp_bin)
+        .args([
+            "token",
+            "--url",
+            &base_url,
+            "--token",
+            "pat_valid_token",
+            "--cf-client-id",
+            "cf-id-123.access",
+            "--cf-client-secret",
+            "cf-secret-456",
+            "--config",
+        ])
+        .arg(&cfg_path)
+        .env_remove("MCP_APP_URL")
+        .env_remove("MCP_APP_TOKEN")
+        .env_remove("MCP_CF_ACCESS_CLIENT_ID")
+        .env_remove("MCP_CF_ACCESS_CLIENT_SECRET")
+        .output()
+        .await
+        .expect("run mcp token --token");
+    assert!(
+        ok_out.status.success(),
+        "expected mcp token --token to succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    let saved = ClientConfig::load(META.slug.as_ref(), Some(&cfg_path)).expect("load saved config");
+    assert_eq!(saved.app_url, base_url);
+    assert_eq!(saved.token, "pat_valid_token");
+    assert_eq!(
+        saved.cf_access_client_id.as_deref(),
+        Some("cf-id-123.access")
+    );
+    assert_eq!(
+        saved.cf_access_client_secret.as_deref(),
+        Some("cf-secret-456")
+    );
+    let saved_raw = std::fs::read_to_string(&cfg_path).expect("read saved config");
+
+    // 2. Failed /api/auth/me verification exits non-zero and leaves existing config untouched.
+    let bad_out = Command::new(mcp_bin)
+        .args([
+            "token",
+            "--url",
+            &base_url,
+            "--token",
+            "pat_invalid_token",
+            "--cf-client-id",
+            "cf-id-999.access",
+            "--cf-client-secret",
+            "cf-secret-999",
+            "--config",
+        ])
+        .arg(&cfg_path)
+        .env_remove("MCP_APP_URL")
+        .env_remove("MCP_APP_TOKEN")
+        .env_remove("MCP_CF_ACCESS_CLIENT_ID")
+        .env_remove("MCP_CF_ACCESS_CLIENT_SECRET")
+        .output()
+        .await
+        .expect("run mcp token --token with invalid token");
+    assert!(!bad_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).expect("read preserved config"),
+        saved_raw
+    );
+
+    let recorded = seen_headers.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "Bearer pat_valid_token".to_string(),
+                "cf-id-123.access".to_string(),
+                "cf-secret-456".to_string(),
+            ),
+            (
+                "Bearer pat_invalid_token".to_string(),
+                "cf-id-999.access".to_string(),
+                "cf-secret-999".to_string(),
+            ),
+        ]
+    );
+
+    server.abort();
 }
 
 #[tokio::test]
