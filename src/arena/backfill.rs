@@ -821,7 +821,7 @@ fn tool_complete_succeeded(d: &ToolCompleteData, result_text: &str, is_bash: boo
         return true;
     }
     let lower = result_text.to_ascii_lowercase();
-    !(lower.contains("completed with exit code") && !lower.contains("completed with exit code 0"))
+    !lower.contains("completed with exit code") || lower.contains("completed with exit code 0")
 }
 
 fn is_skip_marker_command(cmd: &str) -> bool {
