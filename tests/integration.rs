@@ -3295,6 +3295,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
 
     use axum::Json;
     use axum::routing::post;
+    use tokio::sync::Notify;
 
     let Some(tdb) = TestDb::setup().await else {
         return;
@@ -3304,6 +3305,10 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
 
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_route = Arc::clone(&calls);
+    let slow_started = Arc::new(Notify::new());
+    let slow_started_for_route = Arc::clone(&slow_started);
+    let slow_release = Arc::new(Notify::new());
+    let slow_release_for_route = Arc::clone(&slow_release);
 
     let router = build_openapi_router(state.upload_body_limit()).route(
         "/api/test-items",
@@ -3311,6 +3316,8 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
             move |rust_home_server::auth::AuthenticatedUser(user): rust_home_server::auth::AuthenticatedUser,
                   Json(body): Json<Value>| {
                 let calls = Arc::clone(&calls_for_route);
+                let slow_started = Arc::clone(&slow_started_for_route);
+                let slow_release = Arc::clone(&slow_release_for_route);
                 async move {
                     let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                     let mode = body["mode"].as_str().unwrap_or("ok");
@@ -3318,7 +3325,8 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
                         panic!("simulated handler panic after partial work");
                     }
                     if mode == "slow_ok" {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        slow_started.notify_one();
+                        slow_release.notified().await;
                     }
                     let status = match mode {
                         "conflict" => axum::http::StatusCode::CONFLICT,
@@ -3531,21 +3539,26 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
     // 8. Client disconnect mid-flight still finishes the spawned handler and caches the receipt.
     let calls_before_drop = calls.load(Ordering::SeqCst);
     let key_drop = "mut-key-disconnect";
-    let drop_res = user_a
-        .post(format!("{base_url}/api/test-items"))
-        .header("Idempotency-Key", key_drop)
-        .timeout(Duration::from_millis(25))
-        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
-        .send()
-        .await;
-    assert!(
-        drop_res.is_err(),
-        "client should time out before slow handler completes"
-    );
+    let drop_client = user_a.clone();
+    let drop_url = format!("{base_url}/api/test-items");
+    let drop_task = tokio::spawn(async move {
+        let _ = drop_client
+            .post(drop_url)
+            .header("Idempotency-Key", key_drop)
+            .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+            .send()
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), slow_started.notified())
+        .await
+        .expect("handler should start before client disconnects");
+    drop_task.abort();
+    let _ = drop_task.await;
+    slow_release.notify_one();
 
     let mut retry_after_drop = None;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let resp = user_a
             .post(format!("{base_url}/api/test-items"))
             .header("Idempotency-Key", key_drop)
