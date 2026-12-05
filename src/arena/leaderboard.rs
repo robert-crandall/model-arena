@@ -12,7 +12,7 @@ use crate::arena::types::{
     SKILL_PLAN_TOURNAMENT, TOURNAMENT_LENSES, Trial, TrialComparison, VALID_SIZE_BUCKETS,
     VALID_TASK_KINDS, infer_lineage, is_trial_competing_role, is_valid_skill, model_effort_key,
 };
-use crate::routes::ApiError;
+use rust_home_server::routes::ApiError;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct RunRow {

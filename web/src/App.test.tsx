@@ -145,7 +145,9 @@ describe("Model Arena SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000001",
           email: body.email.toLowerCase(),
           name: "Leo",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00Z",
         };
         return jsonResponse(currentUser);
       }
@@ -160,7 +162,9 @@ describe("Model Arena SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000002",
           email: body.email.toLowerCase(),
           name: body.name ?? "",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00Z",
         };
         return jsonResponse(currentUser, 201);
       }
@@ -170,7 +174,7 @@ describe("Model Arena SPA foundation", () => {
           return jsonResponse({ error: "session store unavailable" }, 500);
         }
         currentUser = null;
-        return new Response(null, { status: 204 });
+        return jsonResponse({ logoutUrl: null });
       }
 
       if (url.pathname === "/api/tokens" && method === "GET") {
@@ -334,7 +338,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
 
     const host = document.createElement("div");
@@ -511,7 +517,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
     const initialToken: ApiToken = {
       id: "00000000-0000-0000-0000-000000000077",
@@ -618,7 +626,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
     const sampleCard = {
       model: "claude-opus-4.7",
@@ -1092,6 +1102,103 @@ describe("Model Arena SPA foundation", () => {
         "Plan tournament: who wins which lens?",
       );
     });
+  });
+
+  it("hides password form in forward-auth mode and follows SSO logoutUrl on sign-out", async () => {
+    const assignSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: "https://arena.home",
+        assign: assignSpy,
+      },
+    });
+
+    try {
+      vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        const method = req.method.toUpperCase();
+
+        if (url.pathname === "/api/app" && method === "GET") {
+          return jsonResponse({
+            registrationOpen: false,
+            cloudflareAccessEnabled: false,
+            forwardAuthEnabled: true,
+            uploadsEnabled: false,
+          });
+        }
+        if (url.pathname === "/api/auth/me" && method === "GET") {
+          if (!currentUser) {
+            return jsonResponse({ error: "authentication required" }, 401);
+          }
+          return jsonResponse(currentUser);
+        }
+        if (url.pathname === "/api/auth/logout" && method === "POST") {
+          currentUser = null;
+          return jsonResponse({ logoutUrl: "/oauth2/sign_out" });
+        }
+        if (url.pathname === "/api/leaderboard" && method === "GET") {
+          return jsonResponse(leaderboardData);
+        }
+        if (url.pathname === "/api/coding-leaderboard" && method === "GET") {
+          return jsonResponse(codingLeaderboardData);
+        }
+        if (url.pathname === "/api/shadow-leaderboard" && method === "GET") {
+          return jsonResponse(shadowLeaderboardData);
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      });
+
+      // 1. Unauthenticated in forward-auth mode: SSO link shown, local form hidden.
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      dispose = render(() => <App />, host);
+
+      await waitFor(() => {
+        const ssoLink = host.querySelector('a[href="/api/auth/reauth"]');
+        expect(ssoLink?.textContent).toContain("Sign in with Google");
+        expect(host.querySelector("form")).toBeNull();
+      });
+
+      dispose();
+      host.remove();
+
+      // 2. Signed-in user clicking Sign out navigates to /oauth2/sign_out?rd=...
+      currentUser = {
+        id: "00000000-0000-0000-0000-000000000001",
+        email: "leo@example.com",
+        name: "Leo",
+        timezone: "UTC",
+        createdAt: "2026-04-20T00:00:00Z",
+        updatedAt: "2026-04-20T00:00:00Z",
+      };
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      dispose = render(() => <App />, host2);
+
+      await waitFor(() => {
+        expect(host2.textContent).toContain("Sign out");
+      });
+
+      const signOutBtn = Array.from(host2.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Sign out"),
+      )!;
+      signOutBtn.click();
+
+      await waitFor(() => {
+        expect(assignSpy).toHaveBeenCalledTimes(1);
+        const target = String(assignSpy.mock.calls[0]?.[0] ?? "");
+        expect(target.startsWith("/oauth2/sign_out?rd=")).toBe(true);
+      });
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
   });
 
 });

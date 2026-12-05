@@ -55,6 +55,9 @@ describe("service worker core handlers", () => {
     expect(shouldBypassPath("/sw.js")).toBe(true);
     expect(shouldBypassPath("/cdn-cgi/access/login")).toBe(true);
     expect(shouldBypassPath("/cdn-cgi/access/logout")).toBe(true);
+    expect(shouldBypassPath("/oauth2")).toBe(true);
+    expect(shouldBypassPath("/oauth2/sign_in")).toBe(true);
+    expect(shouldBypassPath("/oauth2/sign_out")).toBe(true);
 
     expect(shouldBypassPath("/")).toBe(false);
     expect(shouldBypassPath("/index.html")).toBe(false);

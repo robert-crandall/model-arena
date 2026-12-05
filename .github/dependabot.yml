@@ -8,6 +8,19 @@ updates:
       time: "09:00"
       timezone: "America/Los_Angeles"
     open-pull-requests-limit: 10
+    ignore:
+      # Types from these crates appear in rust-home-server's public API; bump
+      # their minor/major versions together with the rust-home-server git tag.
+      - dependency-name: "axum"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "reqwest"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "sqlx"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "utoipa"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "utoipa-axum"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       rust-dependencies:
         patterns:

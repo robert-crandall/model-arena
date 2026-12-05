@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use app::routes::openapi_spec;
+use app::openapi_spec;
 
 fn main() {
     let out_path = std::env::args()

@@ -21,6 +21,8 @@ const AUTH_CHANNEL_NAME = "model-arena:auth";
 interface AuthSnapshot {
   user: User;
   registrationOpen: boolean;
+  cloudflareAccessEnabled?: boolean;
+  forwardAuthEnabled?: boolean;
 }
 
 function readAuthSnapshot(): AuthSnapshot | null {
@@ -38,6 +40,8 @@ function readAuthSnapshot(): AuthSnapshot | null {
       return {
         user: parsed.user,
         registrationOpen: Boolean(parsed.registrationOpen),
+        cloudflareAccessEnabled: Boolean(parsed.cloudflareAccessEnabled),
+        forwardAuthEnabled: Boolean(parsed.forwardAuthEnabled),
       };
     }
   } catch {
@@ -79,6 +83,8 @@ export interface AuthStore {
   networkOffline: Accessor<boolean>;
   user: Accessor<User | null>;
   registrationOpen: Accessor<boolean>;
+  cloudflareAccessEnabled: Accessor<boolean>;
+  forwardAuthEnabled: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
   sessionEpoch: () => number;
   markCfAccessExpired: (expectedEpoch?: number) => void;
@@ -102,11 +108,19 @@ export function AuthProvider(props: { children: JSX.Element }) {
   const [registrationOpen, setRegistrationOpenSignal] = createSignal(
     initialSnapshot?.registrationOpen ?? false,
   );
+  const [cloudflareAccessEnabled, setCloudflareAccessEnabledSignal] = createSignal(
+    initialSnapshot?.cloudflareAccessEnabled ?? false,
+  );
+  const [forwardAuthEnabled, setForwardAuthEnabledSignal] = createSignal(
+    initialSnapshot?.forwardAuthEnabled ?? false,
+  );
   const [cfAccessExpired, setCfAccessExpired] = createSignal(false);
 
   // Plain JS mirrors keep async logic independent of Solid 2.0 batched signal reads.
   let currentUser: User | null = initialSnapshot?.user ?? null;
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
+  let currentCloudflareAccessEnabled = initialSnapshot?.cloudflareAccessEnabled ?? false;
+  let currentForwardAuthEnabled = initialSnapshot?.forwardAuthEnabled ?? false;
   let authGeneration = 0;
   let currentSessionEpoch = 0;
   let authChannel: BroadcastChannel | null = null;
@@ -116,6 +130,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
     writeAuthSnapshot({
       user: currentUser,
       registrationOpen: currentRegistrationOpen,
+      cloudflareAccessEnabled: currentCloudflareAccessEnabled,
+      forwardAuthEnabled: currentForwardAuthEnabled,
     });
   }
 
@@ -139,9 +155,17 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
   }
 
-  function applyRegistrationOpen(regOpen: boolean) {
+  function applyAppFlags(
+    regOpen: boolean,
+    cfEnabled = false,
+    forwardEnabled = false,
+  ) {
     currentRegistrationOpen = regOpen;
+    currentCloudflareAccessEnabled = cfEnabled;
+    currentForwardAuthEnabled = forwardEnabled;
     setRegistrationOpenSignal(regOpen);
+    setCloudflareAccessEnabledSignal(cfEnabled);
+    setForwardAuthEnabledSignal(forwardEnabled);
     persistIfSignedIn();
   }
 
@@ -206,7 +230,11 @@ export function AuthProvider(props: { children: JSX.Element }) {
         setVerified(false);
         setCfAccessExpired(true);
       } else if (appRes.value.data) {
-        applyRegistrationOpen(appRes.value.data.registrationOpen);
+        applyAppFlags(
+          appRes.value.data.registrationOpen,
+          Boolean(appRes.value.data.cloudflareAccessEnabled),
+          Boolean(appRes.value.data.forwardAuthEnabled),
+        );
       }
     }
 
@@ -322,7 +350,11 @@ export function AuthProvider(props: { children: JSX.Element }) {
     try {
       const appRes = await api.GET("/api/app");
       if (appRes.data) {
-        applyRegistrationOpen(appRes.data.registrationOpen);
+        applyAppFlags(
+          appRes.data.registrationOpen,
+          Boolean(appRes.data.cloudflareAccessEnabled),
+          Boolean(appRes.data.forwardAuthEnabled),
+        );
       }
     } catch {
       // Optional post-register bootstrap refresh; keep the signed-in session active.
@@ -332,11 +364,13 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   async function logout(): Promise<{ error?: string }> {
     const signingOutUserId = currentUser?.id ?? null;
+    let logoutUrl: string | null | undefined;
     try {
-      const { error, response } = await api.POST("/api/auth/logout");
+      const { data, error, response } = await api.POST("/api/auth/logout");
       if (error || !response.ok) {
         return { error: error?.error ?? "Unable to sign out." };
       }
+      logoutUrl = data?.logoutUrl;
     } catch {
       return { error: "Could not reach the server to sign out." };
     }
@@ -351,10 +385,24 @@ export function AuthProvider(props: { children: JSX.Element }) {
     setVerified(false);
     setCfAccessExpired(false);
     broadcastAuthEvent("logout", signingOutUserId);
+    if (logoutUrl) {
+      if (logoutUrl === "/oauth2/sign_out") {
+        const origin = window.location.origin;
+        const signInTarget = `${origin}/oauth2/sign_in?rd=${encodeURIComponent(`${origin}/`)}`;
+        window.location.assign(`${logoutUrl}?rd=${encodeURIComponent(signInTarget)}`);
+      } else {
+        window.location.assign(logoutUrl);
+      }
+      return {};
+    }
     try {
       const appRes = await api.GET("/api/app");
       if (appRes.data) {
-        applyRegistrationOpen(appRes.data.registrationOpen);
+        applyAppFlags(
+          appRes.data.registrationOpen,
+          Boolean(appRes.data.cloudflareAccessEnabled),
+          Boolean(appRes.data.forwardAuthEnabled),
+        );
       }
     } catch {
       // Optional post-logout bootstrap refresh.
@@ -368,6 +416,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
     networkOffline,
     user,
     registrationOpen,
+    cloudflareAccessEnabled,
+    forwardAuthEnabled,
     cfAccessExpired,
     sessionEpoch: () => currentSessionEpoch,
     markCfAccessExpired,

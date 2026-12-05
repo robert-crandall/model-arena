@@ -16,7 +16,9 @@ const DEMO_USER: User = {
   id: "00000000-0000-0000-0000-0000000000aa",
   email: "robert@example.com",
   name: "Robert",
+  timezone: "UTC",
   createdAt: "2026-04-20T00:00:00Z",
+  updatedAt: "2026-04-20T00:00:00Z",
 };
 
 function makeLeaderboard(

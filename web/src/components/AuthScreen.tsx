@@ -58,6 +58,27 @@ export function AuthScreen() {
 
   const isRegister = () => mode() === "register" && auth.registrationOpen();
 
+  const ssoAction = (): { href: string; label: string } | null => {
+    if (auth.forwardAuthEnabled()) {
+      return { href: "/api/auth/reauth", label: "Sign in with Google" };
+    }
+    if (auth.cloudflareAccessEnabled()) {
+      return {
+        href: auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login",
+        label: "Sign in with Cloudflare Access",
+      };
+    }
+    if (auth.cfAccessExpired()) {
+      return { href: "/api/auth/reauth", label: "Sign in with Cloudflare Access" };
+    }
+    return null;
+  };
+
+  const showLocalForm = () =>
+    !auth.forwardAuthEnabled() &&
+    !(auth.cloudflareAccessEnabled() && !auth.registrationOpen()) &&
+    !auth.cfAccessExpired();
+
   return (
     <main class="auth-container">
       <section class="auth-card" aria-labelledby="auth-heading">
@@ -97,99 +118,103 @@ export function AuthScreen() {
           </div>
         </Show>
 
-        <Show when={auth.cfAccessExpired()}>
-          <a
-            href="/api/auth/reauth"
-            class="btn btn-primary btn-full"
-            onClick={(e) => {
-              if (!confirmDiscardInMemoryOutbox("Signing in again")) {
-                e.preventDefault();
-              }
-            }}
-          >
-            Sign in with Cloudflare Access
-          </a>
+        <Show when={ssoAction()}>
+          {(action) => (
+            <a
+              href={action().href}
+              class="btn btn-primary btn-full"
+              onClick={(e) => {
+                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                  e.preventDefault();
+                }
+              }}
+            >
+              {action().label}
+            </a>
+          )}
         </Show>
 
-        <form class="stack-form" onSubmit={(e) => void handleSubmit(e)}>
-          <Show when={isRegister()}>
+        <Show when={showLocalForm()}>
+          <form class="stack-form" onSubmit={(e) => void handleSubmit(e)}>
+            <Show when={isRegister()}>
+              <div class="field">
+                <label for="auth-name">Name (optional)</label>
+                <input
+                  id="auth-name"
+                  class="input"
+                  type="text"
+                  autocomplete="name"
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
             <div class="field">
-              <label for="auth-name">Name (optional)</label>
+              <label for="auth-email">Email</label>
               <input
-                id="auth-name"
+                id="auth-email"
                 class="input"
-                type="text"
-                autocomplete="name"
-                value={name()}
-                onInput={(e) => setName(e.currentTarget.value)}
+                type="email"
+                required
+                autocomplete="email"
+                value={email()}
+                onInput={(e) => setEmail(e.currentTarget.value)}
               />
             </div>
-          </Show>
 
-          <div class="field">
-            <label for="auth-email">Email</label>
-            <input
-              id="auth-email"
-              class="input"
-              type="email"
-              required
-              autocomplete="email"
-              value={email()}
-              onInput={(e) => setEmail(e.currentTarget.value)}
-            />
-          </div>
+            <div class="field">
+              <label for="auth-password">Password</label>
+              <input
+                id="auth-password"
+                class="input"
+                type="password"
+                required
+                minlength={isRegister() ? 8 : 1}
+                autocomplete={isRegister() ? "new-password" : "current-password"}
+                value={password()}
+                onInput={(e) => setPassword(e.currentTarget.value)}
+              />
+              <Show when={isRegister()}>
+                <span class="field-hint">At least 8 characters.</span>
+              </Show>
+            </div>
 
-          <div class="field">
-            <label for="auth-password">Password</label>
-            <input
-              id="auth-password"
-              class="input"
-              type="password"
-              required
-              minlength={isRegister() ? 8 : 1}
-              autocomplete={isRegister() ? "new-password" : "current-password"}
-              value={password()}
-              onInput={(e) => setPassword(e.currentTarget.value)}
-            />
-            <Show when={isRegister()}>
-              <span class="field-hint">At least 8 characters.</span>
-            </Show>
-          </div>
+            <button class="btn btn-primary" type="submit" disabled={submitting()}>
+              {submitting()
+                ? isRegister()
+                  ? "Creating account..."
+                  : "Signing in..."
+                : isRegister()
+                  ? "Create account"
+                  : "Sign in"}
+            </button>
+          </form>
 
-          <button class="btn btn-primary" type="submit" disabled={submitting()}>
-            {submitting()
-              ? isRegister()
-                ? "Creating account..."
-                : "Signing in..."
-              : isRegister()
-                ? "Create account"
-                : "Sign in"}
-          </button>
-        </form>
-
-        <Show when={auth.registrationOpen()}>
-          <div>
-            <Show
-              when={isRegister()}
-              fallback={
+          <Show when={auth.registrationOpen()}>
+            <div>
+              <Show
+                when={isRegister()}
+                fallback={
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onClick={() => switchMode("register")}
+                  >
+                    Need a household login? Create an account
+                  </button>
+                }
+              >
                 <button
                   type="button"
                   class="link-btn"
-                  onClick={() => switchMode("register")}
+                  onClick={() => switchMode("login")}
                 >
-                  Need a household login? Create an account
+                  Already have an account? Sign in
                 </button>
-              }
-            >
-              <button
-                type="button"
-                class="link-btn"
-                onClick={() => switchMode("login")}
-              >
-                Already have an account? Sign in
-              </button>
-            </Show>
-          </div>
+              </Show>
+            </div>
+          </Show>
         </Show>
       </section>
 
