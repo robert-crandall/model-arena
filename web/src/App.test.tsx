@@ -145,7 +145,9 @@ describe("Model Arena SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000001",
           email: body.email.toLowerCase(),
           name: "Leo",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00Z",
         };
         return jsonResponse(currentUser);
       }
@@ -160,7 +162,9 @@ describe("Model Arena SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000002",
           email: body.email.toLowerCase(),
           name: body.name ?? "",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00Z",
         };
         return jsonResponse(currentUser, 201);
       }
@@ -170,7 +174,7 @@ describe("Model Arena SPA foundation", () => {
           return jsonResponse({ error: "session store unavailable" }, 500);
         }
         currentUser = null;
-        return new Response(null, { status: 204 });
+        return jsonResponse({ logoutUrl: null });
       }
 
       if (url.pathname === "/api/tokens" && method === "GET") {
@@ -334,7 +338,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
 
     const host = document.createElement("div");
@@ -511,7 +517,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
     const initialToken: ApiToken = {
       id: "00000000-0000-0000-0000-000000000077",
@@ -618,7 +626,9 @@ describe("Model Arena SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
     };
     const sampleCard = {
       model: "claude-opus-4.7",

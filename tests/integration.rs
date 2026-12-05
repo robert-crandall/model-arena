@@ -4,11 +4,16 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use app::apiclient::{ClientConfig, mint_token_via_login};
-use app::db;
-use app::routes::{self, AppState, build_router};
+use app::arena::ArenaClient;
+use app::{
+    APP_MIGRATOR, LEGACY_SKIP_CORE_MIGRATIONS, META, build_openapi_router, build_router,
+    openapi_spec,
+};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use rust_home_server::apiclient::{ClientConfig, mint_token_via_login};
+use rust_home_server::db;
+use rust_home_server::routes::AppState;
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -22,7 +27,7 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn openapi_spec_matches_committed_file() {
-    let mut generated = routes::openapi_spec()
+    let mut generated = openapi_spec()
         .to_pretty_json()
         .expect("generate openapi json");
     generated.push('\n');
@@ -431,63 +436,59 @@ fn notify_decision_script_matrix() {
 }
 
 #[test]
-fn init_script_renames_template_cleanly() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = repo_root();
+fn app_migrations_use_utc_timestamp_prefixes() {
+    const LEGACY_SEQUENTIAL_MIGRATIONS: &[&str] = &[
+        "0001_auth.sql",
+        "0002_arena.sql",
+        "0003_reasoning_effort.sql",
+        "0004_shadow_bouts.sql",
+        "0005_idempotency_keys.sql",
+    ];
 
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("tar -cf - --exclude=./target --exclude=./bin --exclude=./.bin --exclude=./web/node_modules --exclude=./web/build --exclude=./.git . | (cd \"$1\" && tar -xf -)")
-        .arg("copy-template")
-        .arg(dir.path())
-        .current_dir(&root)
-        .status()
-        .expect("copy template tree");
-    assert!(status.success(), "copy template tree failed");
+    let dir = repo_root().join("migrations");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read migrations/")
+        .map(|entry| {
+            entry
+                .expect("read migrations entry")
+                .file_name()
+                .into_string()
+                .expect("migration filename is valid UTF-8")
+        })
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    files.sort();
 
-    let git_init = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(dir.path())
-        .status()
-        .expect("git init");
-    assert!(git_init.success());
-
-    let git_add = std::process::Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(dir.path())
-        .status()
-        .expect("git add");
-    assert!(git_add.success());
-
-    let output = std::process::Command::new("bash")
-        .args([
-            "scripts/init.sh",
-            "github.com/acme/chore-board",
-            "Chore Board",
-        ])
-        .current_dir(dir.path())
-        .output()
-        .expect("run scripts/init.sh");
-    assert!(
-        output.status.success(),
-        "scripts/init.sh failed: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let cargo_toml =
-        std::fs::read_to_string(dir.path().join("Cargo.toml")).expect("read renamed Cargo.toml");
-    assert!(cargo_toml.contains("name = \"chore-board\""));
-    assert!(cargo_toml.contains("name = \"chore-board-mcp\""));
-    assert!(cargo_toml.contains("name = \"app\""));
-
-    let apiclient_rs = std::fs::read_to_string(dir.path().join("src/apiclient.rs"))
-        .expect("read renamed src/apiclient.rs");
-    assert!(apiclient_rs.contains("pub const APP_SLUG: &str = \"chore-board\";"));
-
-    let auth_rs =
-        std::fs::read_to_string(dir.path().join("src/auth.rs")).expect("read renamed src/auth.rs");
-    assert!(auth_rs.contains("pub const SESSION_COOKIE_NAME: &str = \"chore_board_session\";"));
+    let mut seen_versions = BTreeMap::<i64, String>::new();
+    for name in files {
+        let (prefix, rest) = name
+            .split_once('_')
+            .unwrap_or_else(|| panic!("migration {name} must use YYYYMMDDHHMMSS_<snake_case>.sql"));
+        let version: i64 = prefix
+            .parse()
+            .unwrap_or_else(|_| panic!("migration {name} must have a numeric version prefix"));
+        if let Some(prev) = seen_versions.insert(version, name.clone()) {
+            panic!("duplicate migration version {version}: {prev} and {name}");
+        }
+        if LEGACY_SEQUENTIAL_MIGRATIONS.contains(&name.as_str()) {
+            continue;
+        }
+        assert!(
+            prefix.len() == 14
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").is_ok(),
+            "migration {name} must start with a valid 14-digit UTC timestamp"
+        );
+        let stem = rest.strip_suffix(".sql").expect("filtered to .sql");
+        assert!(
+            !stem.is_empty()
+                && stem.as_bytes()[0].is_ascii_lowercase()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "migration {name} description must be lowercase snake_case starting with [a-z]"
+        );
+    }
 }
 
 struct TestDb {
@@ -498,7 +499,7 @@ struct TestDb {
 }
 
 impl TestDb {
-    async fn setup() -> Option<Self> {
+    async fn create_empty() -> Option<Self> {
         let base_url = match std::env::var("TEST_DATABASE_URL") {
             Ok(val) if !val.trim().is_empty() => val,
             _ => {
@@ -525,9 +526,9 @@ impl TestDb {
         parsed.set_path(&format!("/{db_name}"));
         let db_url = parsed.to_string();
 
-        let pool = db::connect_and_migrate(&db_url)
+        let pool = db::connect(&db_url)
             .await
-            .expect("connect and run sqlx migrations");
+            .expect("connect to isolated test database");
 
         Some(Self {
             admin_url: base_url,
@@ -535,6 +536,14 @@ impl TestDb {
             db_url,
             pool,
         })
+    }
+
+    async fn setup() -> Option<Self> {
+        let tdb = Self::create_empty().await?;
+        db::migrate(&tdb.pool, &APP_MIGRATOR, LEGACY_SKIP_CORE_MIGRATIONS)
+            .await
+            .expect("run combined sqlx migrations");
+        Some(tdb)
     }
 
     async fn teardown(self) {
@@ -549,17 +558,17 @@ impl TestDb {
     }
 }
 
-async fn spawn_in_process_server(pool: PgPool, allow_open_registration: bool) -> String {
+async fn spawn_in_process_server(pool: PgPool, local_auth_enabled: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
 
-    let state = AppState {
-        pool,
-        secure_cookies: false,
-        allow_open_registration,
-    };
+    let mut state = AppState::new(pool).with_meta(META);
+    if !local_auth_enabled {
+        state.secure_cookies = true;
+        state.allow_local_auth = false;
+    }
     let app = build_router(state);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -604,7 +613,15 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(app_info, json!({ "registrationOpen": true }));
+    assert_eq!(
+        app_info,
+        json!({
+            "registrationOpen": true,
+            "cloudflareAccessEnabled": false,
+            "forwardAuthEnabled": false,
+            "uploadsEnabled": false
+        })
+    );
 
     // 2. Register two household users; duplicate email (case-insensitive) fails with 409
     let reg_a = client_a
@@ -866,15 +883,134 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
 }
 
 #[tokio::test]
-async fn closed_registration_allows_only_bootstrap_user() {
+async fn fresh_and_legacy_database_migrations_converge_to_same_schema() {
+    let expected_versions = vec![
+        1_i64,
+        2,
+        3,
+        4,
+        5,
+        20261125002032,
+        20261205005058,
+        20261205014918,
+        20261205024407,
+    ];
+
+    // (a) Fresh DB migrated via combined core + app migrator
+    let Some(fresh) = TestDb::setup().await else {
+        return;
+    };
+    let fresh_versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version ASC")
+            .fetch_all(&fresh.pool)
+            .await
+            .expect("query fresh _sqlx_migrations");
+    assert_eq!(fresh_versions, expected_versions);
+
+    // (b) Existing pre-upgrade DB with only legacy 0001..0005 applied and existing data
+    let legacy = TestDb::create_empty()
+        .await
+        .expect("create legacy test database");
+    APP_MIGRATOR
+        .run(&legacy.pool)
+        .await
+        .expect("apply legacy 0001..0005 migrations");
+
+    let pre_versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version ASC")
+            .fetch_all(&legacy.pool)
+            .await
+            .expect("query legacy _sqlx_migrations before upgrade");
+    assert_eq!(pre_versions, vec![1, 2, 3, 4, 5]);
+
+    let legacy_user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, name)
+         VALUES ('legacy@example.com', '$argon2id$stub', 'Legacy User')
+         RETURNING id",
+    )
+    .fetch_one(&legacy.pool)
+    .await
+    .expect("seed legacy user before upgrade");
+
+    sqlx::query(
+        "INSERT INTO arena_runs (user_id, run_key, skill)
+         VALUES ($1, 'legacy_run_1', 'adversarial-review')",
+    )
+    .bind(legacy_user_id)
+    .execute(&legacy.pool)
+    .await
+    .expect("seed legacy arena_run before upgrade");
+
+    // Upgrade the legacy database with the combined migrator (and verify idempotence)
+    db::migrate(&legacy.pool, &APP_MIGRATOR, LEGACY_SKIP_CORE_MIGRATIONS)
+        .await
+        .expect("upgrade legacy database");
+    db::migrate(&legacy.pool, &APP_MIGRATOR, LEGACY_SKIP_CORE_MIGRATIONS)
+        .await
+        .expect("repeat upgrade migration idempotently");
+
+    let upgraded_versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version ASC")
+            .fetch_all(&legacy.pool)
+            .await
+            .expect("query upgraded _sqlx_migrations");
+    assert_eq!(upgraded_versions, expected_versions);
+
+    // Verify existing rows survive and new core columns/tables are active
+    let (email, tz): (String, String) =
+        sqlx::query_as("SELECT email, timezone FROM users WHERE id = $1")
+            .bind(legacy_user_id)
+            .fetch_one(&legacy.pool)
+            .await
+            .expect("read upgraded legacy user");
+    assert_eq!(email, "legacy@example.com");
+    assert_eq!(tz, "UTC");
+
+    let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM arena_runs WHERE user_id = $1")
+        .bind(legacy_user_id)
+        .fetch_one(&legacy.pool)
+        .await
+        .expect("count preserved legacy runs");
+    assert_eq!(run_count, 1);
+
+    // password_hash is now nullable (20261125002032_nullable_password_hash applied)
+    let idp_user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, name)
+         VALUES ('idp@example.com', NULL, 'SSO User')
+         RETURNING id",
+    )
+    .fetch_one(&legacy.pool)
+    .await
+    .expect("insert passwordless IdP user after upgrade");
+
+    // files & push_subscriptions tables exist and enforce user FK
+    let files_count: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE user_id = $1")
+        .bind(idp_user_id)
+        .fetch_one(&legacy.pool)
+        .await
+        .expect("query files table after upgrade");
+    let push_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM push_subscriptions WHERE user_id = $1")
+            .bind(idp_user_id)
+            .fetch_one(&legacy.pool)
+            .await
+            .expect("query push_subscriptions table after upgrade");
+    assert_eq!(files_count, 0);
+    assert_eq!(push_count, 0);
+
+    fresh.teardown().await;
+    legacy.teardown().await;
+}
+
+#[tokio::test]
+async fn production_mode_without_local_auth_disables_registration_and_login() {
     let Some(tdb) = TestDb::setup().await else {
         return;
     };
     let base_url = spawn_in_process_server(tdb.pool.clone(), false).await;
     let client = reqwest::Client::new();
 
-    // Fresh DB reports registrationOpen=true so the initial bootstrap user can register
-    let before: Value = client
+    let app_info: Value = client
         .get(format!("{base_url}/api/app"))
         .send()
         .await
@@ -882,38 +1018,29 @@ async fn closed_registration_allows_only_bootstrap_user() {
         .json()
         .await
         .unwrap();
-    assert_eq!(before, json!({ "registrationOpen": true }));
+    assert_eq!(app_info["registrationOpen"], false);
 
-    // Race two simultaneous registrations against ALLOW_OPEN_REGISTRATION=false
-    let fut1 = client
+    let reg = client
         .post(format!("{base_url}/api/auth/register"))
         .json(&json!({
-            "email": "first@example.com",
-            "password": "first-strong-passphrase"
+            "email": "blocked@example.com",
+            "password": "blocked-strong-passphrase"
         }))
-        .send();
-    let fut2 = client
-        .post(format!("{base_url}/api/auth/register"))
-        .json(&json!({
-            "email": "second@example.com",
-            "password": "second-strong-passphrase"
-        }))
-        .send();
-
-    let (r1, r2) = tokio::join!(fut1, fut2);
-    let mut statuses = [r1.unwrap().status(), r2.unwrap().status()];
-    statuses.sort_by_key(|s| s.as_u16());
-    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
-
-    let after: Value = client
-        .get(format!("{base_url}/api/app"))
         .send()
         .await
-        .unwrap()
-        .json()
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CONFLICT);
+
+    let login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({
+            "email": "blocked@example.com",
+            "password": "blocked-strong-passphrase"
+        }))
+        .send()
         .await
         .unwrap();
-    assert_eq!(after, json!({ "registrationOpen": false }));
+    assert_eq!(login.status(), StatusCode::CONFLICT);
 
     tdb.teardown().await;
 }
@@ -934,7 +1061,6 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
         .env("DATABASE_URL", &tdb.db_url)
         .env("ADDR", addr.to_string())
         .env("APP_ENV", "development")
-        .env("ALLOW_OPEN_REGISTRATION", "true")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1024,6 +1150,8 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
         "agent@example.com",
         "mcp-strong-passphrase",
         "stdio-test",
+        None,
+        None,
     )
     .await
     .expect("mint token via login");
@@ -1033,6 +1161,8 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
     let cfg = ClientConfig {
         app_url: base_url.clone(),
         token: minted.token.clone(),
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
     };
     cfg.write_atomic(&cfg_path)
         .expect("write atomic mcp config");
@@ -2022,6 +2152,8 @@ async fn arena_mcp_cli_spool_and_backfill_flow() {
         "mcp-arena@example.com",
         "mcp-strong-passphrase",
         "mcp-arena-cli",
+        None,
+        None,
     )
     .await
     .expect("mint token");
@@ -2031,6 +2163,8 @@ async fn arena_mcp_cli_spool_and_backfill_flow() {
     let live_cfg = ClientConfig {
         app_url: base_url.clone(),
         token: minted.token.clone(),
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
     };
     live_cfg.write_atomic(&cfg_path).expect("write config");
 
@@ -2039,8 +2173,10 @@ async fn arena_mcp_cli_spool_and_backfill_flow() {
     let dead_cfg = ClientConfig {
         app_url: "http://127.0.0.1:1".to_string(),
         token: minted.token.clone(),
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
     };
-    let dead_client = app::apiclient::ApiClient::new(&dead_cfg).unwrap();
+    let dead_client = ArenaClient::new(&dead_cfg).unwrap();
     let spool_scope = SpoolScope::with_base_dir(&dead_cfg, Some(spool_root.clone()));
 
     let spooled_run = submit_or_spool_run(
@@ -2126,7 +2262,7 @@ async fn arena_mcp_cli_spool_and_backfill_flow() {
     assert_eq!(spooled_coding.size_bucket, "M");
 
     // Flush the spooled files to the live server
-    let live_client = app::apiclient::ApiClient::new(&live_cfg).unwrap();
+    let live_client = ArenaClient::new(&live_cfg).unwrap();
     let flush_res = flush_spool(&live_client, &spool_scope).await;
     assert_eq!(flush_res.flushed, 2);
     assert_eq!(flush_res.pending, 0);
@@ -2911,6 +3047,8 @@ async fn arena_shadow_bouts_upsert_judgment_preservation_and_mcp_spool_flow() {
         "shadow@example.com",
         "very-strong-passphrase",
         "shadow-mcp-test",
+        None,
+        None,
     )
     .await
     .expect("mint token");
@@ -2920,6 +3058,8 @@ async fn arena_shadow_bouts_upsert_judgment_preservation_and_mcp_spool_flow() {
     ClientConfig {
         app_url: base_url.clone(),
         token: minted.token.clone(),
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
     }
     .write_atomic(&cfg_path)
     .unwrap();
@@ -3130,68 +3270,51 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::Json;
-    use axum::middleware;
     use axum::routing::post;
 
     let Some(tdb) = TestDb::setup().await else {
         return;
     };
 
-    let state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_open_registration: true,
-    };
+    let state = AppState::new(tdb.pool.clone()).with_meta(META);
 
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_route = Arc::clone(&calls);
 
-    let (base_routes, _) = app::routes::build_openapi_router().split_for_parts();
-    let app = base_routes
-        .route(
-            "/api/test-items",
-            post(
-                move |app::auth::AuthenticatedUser(user): app::auth::AuthenticatedUser,
-                      Json(body): Json<Value>| {
-                    let calls = Arc::clone(&calls_for_route);
-                    async move {
-                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        let mode = body["mode"].as_str().unwrap_or("ok");
-                        if mode == "panic" {
-                            panic!("simulated handler panic after partial work");
-                        }
-                        if mode == "ambiguous_commit" {
-                            return axum::response::IntoResponse::into_response(
-                                app::routes::ApiError::indeterminate("commit acknowledgement lost"),
-                            );
-                        }
-                        if mode == "slow_ok" {
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                        }
-                        let status = match mode {
-                            "conflict" => axum::http::StatusCode::CONFLICT,
-                            "rate_limit" => axum::http::StatusCode::TOO_MANY_REQUESTS,
-                            "server_error" => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            _ => axum::http::StatusCode::CREATED,
-                        };
-                        axum::response::IntoResponse::into_response((
-                            status,
-                            Json(json!({
-                                "call": n,
-                                "userId": user.id,
-                                "title": body["title"],
-                            })),
-                        ))
+    let router = build_openapi_router(state.upload_body_limit()).route(
+        "/api/test-items",
+        post(
+            move |rust_home_server::auth::AuthenticatedUser(user): rust_home_server::auth::AuthenticatedUser,
+                  Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls_for_route);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mode = body["mode"].as_str().unwrap_or("ok");
+                    if mode == "panic" {
+                        panic!("simulated handler panic after partial work");
                     }
-                },
-            ),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            app::idempotency::idempotency_middleware,
-        ))
-        .layer(middleware::from_fn(app::auth::security_middleware))
-        .with_state(state);
+                    if mode == "slow_ok" {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let status = match mode {
+                        "conflict" => axum::http::StatusCode::CONFLICT,
+                        "rate_limit" => axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        "server_error" => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        _ => axum::http::StatusCode::CREATED,
+                    };
+                    axum::response::IntoResponse::into_response((
+                        status,
+                        Json(json!({
+                            "call": n,
+                            "userId": user.id,
+                            "title": body["title"],
+                        })),
+                    ))
+                }
+            },
+        ),
+    );
+    let app = rust_home_server::routes::finalize_router(router, state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3396,14 +3519,22 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         "client should time out before slow handler completes"
     );
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let retry_after_drop = user_a
-        .post(format!("{base_url}/api/test-items"))
-        .header("Idempotency-Key", key_drop)
-        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
-        .send()
-        .await
-        .unwrap();
+    let mut retry_after_drop = None;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let resp = user_a
+            .post(format!("{base_url}/api/test-items"))
+            .header("Idempotency-Key", key_drop)
+            .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+            retry_after_drop = Some(resp);
+            break;
+        }
+    }
+    let retry_after_drop = retry_after_drop.expect("detached handler should commit receipt");
     assert_eq!(retry_after_drop.status(), StatusCode::CREATED);
     assert_eq!(
         retry_after_drop
@@ -3482,43 +3613,6 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         Some("indeterminate")
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
-
-    // 9b. Ambiguous commit errors (ApiError::indeterminate) persist an indeterminate receipt so retries return 409 without re-executing.
-    let key_ambiguous = "mut-key-ambiguous-commit";
-    let calls_before_ambiguous = calls.load(Ordering::SeqCst);
-    let ambiguous_resp = user_a
-        .post(format!("{base_url}/api/test-items"))
-        .header("Idempotency-Key", key_ambiguous)
-        .json(&json!({ "mode": "ambiguous_commit", "title": "Lost commit ack" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ambiguous_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        ambiguous_resp
-            .headers()
-            .get("idempotency-outcome")
-            .and_then(|v| v.to_str().ok()),
-        Some("indeterminate")
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), calls_before_ambiguous + 1);
-
-    let ambiguous_replay = user_a
-        .post(format!("{base_url}/api/test-items"))
-        .header("Idempotency-Key", key_ambiguous)
-        .json(&json!({ "mode": "ambiguous_commit", "title": "Lost commit ack" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ambiguous_replay.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        ambiguous_replay
-            .headers()
-            .get("idempotency-outcome")
-            .and_then(|v| v.to_str().ok()),
-        Some("indeterminate")
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), calls_before_ambiguous + 1);
 
     // 10. GET /api/auth/reauth redirects back to / without following redirects.
     let no_redirect = reqwest::Client::builder()

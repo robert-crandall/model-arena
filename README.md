@@ -91,7 +91,7 @@ Host triage is a fast proxy, not gospel. If an adopted finding later turns out t
 
 ## Tech Stack
 
-- **Backend:** Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL `18`), `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, `rust-embed` single-binary SPA serving.
+- **Backend:** [`rust-home-server`](https://github.com/robert-crandall/rust-home-server) (`v0.1.0`, Rust 2024 `1.95+`, Axum `0.8`, SQLx `0.8` PostgreSQL `18`, `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, `forward_auth` + Cloudflare Access JWTs), `rust-embed` single-binary SPA serving.
 - **Frontend:** Solid `2.0`, Vite `8`, Vitest `5`, Bun `1.3`, `openapi-fetch` + `openapi-typescript`.
 - **MCP Server:** `model-arena-mcp` (`rmcp` over local `stdio`) with offline spooling and historical session backfill (`backfill_sessions`), reading credentials from `~/.config/model-arena.json` or `MCP_APP_URL` / `MCP_APP_TOKEN`.
 - **Deployment:** Nonroot distroless container (`ghcr.io/robert-crandall/model-arena:main`) with built-in healthcheck.
@@ -141,10 +141,10 @@ services:
     environment:
       DATABASE_URL: postgres://model_arena:${POSTGRES_PASSWORD}@db:5432/model_arena?sslmode=disable
       ADDR: ":8080"
-      # Put HTTPS termination in front when setting APP_ENV=production;
-      # leave APP_ENV unset when serving plain HTTP on a trusted LAN.
+      # Put HTTPS termination in front when setting APP_ENV=production.
+      # Production requires FORWARD_AUTH_SECRET or CF_ACCESS_* unless ALLOW_LOCAL_AUTH=true.
       APP_ENV: production
-      ALLOW_OPEN_REGISTRATION: "true"
+      FORWARD_AUTH_SECRET: ${FORWARD_AUTH_SECRET:?}
     depends_on:
       db:
         condition: service_healthy
@@ -167,6 +167,5 @@ volumes:
   pgdata:
 ```
 
-- **TLS vs. trusted-LAN HTTP:** `APP_ENV=production` marks the `model_arena_session` cookie `Secure`, so browsers (and `model-arena-mcp token` against an `http://` URL) drop it over plain HTTP. Put TLS termination in front of the container in production (preserving the incoming `Host` header, e.g., `proxy_set_header Host $host` in `nginx`, so same-origin CSRF checks match `Origin`), or leave `APP_ENV` unset when accessing `http://<homelab-ip>:8080` directly on a trusted home network.
-- **Account sign-up:** Flip `ALLOW_OPEN_REGISTRATION=false` once your accounts are created to lock new sign-ups.
+- **Production auth default (`FORWARD_AUTH_SECRET` / `CF_ACCESS_*`):** `APP_ENV=production` marks the `model_arena_session` cookie `Secure` and requires either `FORWARD_AUTH_SECRET` (LAN `oauth2-proxy`, recommended default) or `CF_ACCESS_*` (Cloudflare Access) at startup. To explicitly opt a production deployment into standalone email/password auth instead, set `ALLOW_LOCAL_AUTH=true`. In `APP_ENV=development` (or unset), local password auth works out of the box without a proxy.
 

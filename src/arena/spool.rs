@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::apiclient::{ApiClient, ApiClientError, ClientConfig};
+use rust_home_server::apiclient::ClientConfig;
+
+use crate::arena::client::{ApiClientError, ArenaClient};
 use crate::arena::service::{
     validate_and_normalize_coding_run_input, validate_and_normalize_record_run_input,
 };
@@ -218,7 +220,7 @@ impl SpoolScope {
         }
     }
 
-    pub async fn ensure_verified(&self, client: &ApiClient) {
+    pub async fn ensure_verified(&self, client: &ArenaClient) {
         let already = self
             .verified_scope
             .lock()
@@ -577,7 +579,7 @@ fn recover_stale_claims(dir: &Path) {
     }
 }
 
-pub async fn flush_spool(client: &ApiClient, scope: &SpoolScope) -> FlushSummary {
+pub async fn flush_spool(client: &ArenaClient, scope: &SpoolScope) -> FlushSummary {
     scope.ensure_verified(client).await;
     scope.reconcile_verified_fallbacks();
     let Ok(dir) = scope.active_spool_dir() else {
@@ -641,7 +643,7 @@ pub async fn flush_spool(client: &ApiClient, scope: &SpoolScope) -> FlushSummary
                     let _ = fs::remove_file(&claim_path);
                     summary.flushed += 1;
                 }
-                Err(crate::apiclient::ApiClientError::Status { status: 404, .. }) => {
+                Err(ApiClientError::Status { status: 404, .. }) => {
                     // Older server without /api/shadow-bouts: keep .bout queued rather than rejecting it.
                     restore_claim_without_overwrite(&claim_path, &full_path);
                     summary.pending += 1;
@@ -708,7 +710,7 @@ pub async fn flush_spool(client: &ApiClient, scope: &SpoolScope) -> FlushSummary
 }
 
 pub async fn submit_or_spool_run(
-    client: &ApiClient,
+    client: &ArenaClient,
     scope: &SpoolScope,
     mut input: RecordRunInput,
 ) -> Result<RecordedRunOutput, String> {
@@ -747,7 +749,7 @@ pub async fn submit_or_spool_run(
 }
 
 pub async fn submit_or_spool_coding_run(
-    client: &ApiClient,
+    client: &ArenaClient,
     scope: &SpoolScope,
     mut input: CodingRunInput,
 ) -> Result<RecordedCodingRunOutput, String> {
@@ -786,7 +788,7 @@ pub async fn submit_or_spool_coding_run(
 }
 
 pub async fn submit_or_spool_shadow_bout(
-    client: &ApiClient,
+    client: &ArenaClient,
     scope: &SpoolScope,
     mut input: ShadowBoutInput,
 ) -> Result<RecordedShadowBoutOutput, String> {
@@ -875,6 +877,8 @@ mod tests {
         let cfg1 = ClientConfig {
             app_url: "http://127.0.0.1:18080".to_string(),
             token: "pat_11111111-1111-1111-1111-111111111111_secret1".to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
         };
         let scope1 = SpoolScope::with_base_dir(&cfg1, Some(dir.path().to_path_buf()));
 
@@ -895,6 +899,8 @@ mod tests {
         let cfg2 = ClientConfig {
             app_url: "http://127.0.0.1:18080".to_string(),
             token: "pat_22222222-2222-2222-2222-222222222222_secret2".to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
         };
         let scope2 = SpoolScope::with_base_dir(&cfg2, Some(dir.path().to_path_buf()));
         write_spool_run(&scope2, sample_run("offline_run_2")).unwrap();
@@ -909,6 +915,8 @@ mod tests {
         let cfg = ClientConfig {
             app_url: "http://127.0.0.1:18080".to_string(),
             token: "pat_33333333-3333-3333-3333-333333333333_secret3".to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
         };
         let scope = SpoolScope::with_base_dir(&cfg, Some(dir.path().to_path_buf()));
 
@@ -959,6 +967,8 @@ mod tests {
         let cfg = ClientConfig {
             app_url: "https://arena.example".to_string(),
             token: "pat_bout_token".to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
         };
         let scope = SpoolScope::with_base_dir(&cfg, Some(tmp.path().to_path_buf()));
         let bout = ShadowBoutInput {
@@ -1049,8 +1059,10 @@ mod tests {
         let cfg = ClientConfig {
             app_url: format!("http://{addr}"),
             token: "pat_old_server".to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
         };
-        let client = ApiClient::new(&cfg).unwrap();
+        let client = ArenaClient::new(&cfg).unwrap();
         let scope = SpoolScope::with_base_dir(&cfg, Some(tmp.path().to_path_buf()));
         let bout = ShadowBoutInput {
             bout_key: "sb_404_1".to_string(),

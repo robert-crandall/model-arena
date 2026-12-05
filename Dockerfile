@@ -17,7 +17,7 @@ RUN bun run build
 FROM rust:1.95-bookworm AS rust-build
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
 

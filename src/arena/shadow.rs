@@ -13,7 +13,7 @@ use crate::arena::types::{
     ReasoningEffortSchema, StringEnum, VALID_REASONING_EFFORTS, VALID_TASK_KINDS, infer_lineage,
     model_effort_key, normalize_reasoning_effort,
 };
-use crate::routes::ApiError;
+use rust_home_server::routes::ApiError;
 
 pub const SHADOW_TRACK_CODING: &str = "coding";
 pub const SHADOW_TRACK_ORCHESTRATION: &str = "orchestration";
@@ -753,7 +753,7 @@ pub async fn record_shadow_bout(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit shadow bout");
-        ApiError::indeterminate("failed to record shadow bout")
+        ApiError::internal("failed to record shadow bout")
     })?;
 
     Ok(RecordedShadowBoutOutput {

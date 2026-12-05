@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::apiclient::ApiClient;
+use crate::arena::client::ArenaClient;
 use crate::arena::service::validate_and_normalize_record_run_input;
 use crate::arena::spool::{SpoolScope, submit_or_spool_run};
 use crate::arena::types::{
@@ -71,7 +71,7 @@ fn is_shadow_bout_session(session_dir: &Path) -> bool {
 }
 
 pub async fn run_backfill(
-    client: &ApiClient,
+    client: &ArenaClient,
     spool_scope: &SpoolScope,
     args: BackfillArgs,
 ) -> Result<BackfillSummary, String> {
@@ -821,10 +821,7 @@ fn tool_complete_succeeded(d: &ToolCompleteData, result_text: &str, is_bash: boo
         return true;
     }
     let lower = result_text.to_ascii_lowercase();
-    if lower.contains("completed with exit code") && !lower.contains("completed with exit code 0") {
-        return false;
-    }
-    true
+    !(lower.contains("completed with exit code") && !lower.contains("completed with exit code 0"))
 }
 
 fn is_skip_marker_command(cmd: &str) -> bool {

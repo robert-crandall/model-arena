@@ -4,26 +4,28 @@ Guidance for AI coding agents working in `robert-crandall/model-arena`.
 
 ## Overview
 
-`model-arena` is a self-hosted homelab web application and local `stdio` MCP server starter built on **Rust + Solid 2.0**.
+`model-arena` is a self-hosted homelab web application and local `stdio` MCP server built on **`rust-home-server` (`v0.1.0`) + Solid 2.0**.
 
-- **Backend**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL 18), `utoipa` + `utoipa-axum` (OpenAPI 3.1), Argon2id sessions + `pat_` personal access tokens, `rust-embed` SPA serving.
-- **MCP server**: `model-arena-mcp` (`rmcp` over local `stdio`), talking to the HTTP API using `~/.config/model-arena.json` (`MCP_APP_URL` / `MCP_APP_TOKEN` overrides).
+- **Backend**: `rust-home-server` (`v0.1.0`) library crate (Rust 2024 `1.95+`, Axum `0.8`, SQLx `0.8` PostgreSQL 18, `utoipa` + `utoipa-axum` OpenAPI 3.1, Argon2id sessions + `pat_` personal access tokens, trusted proxy `forward_auth` + Cloudflare Access JWTs, household profiles, per-user IANA timezones, optional file uploads & Web Push, `Idempotency-Key` middleware) plus `model-arena` domain code in `src/arena/` and `src/routes.rs`, and `rust-embed` SPA serving in `src/bin/server.rs`.
+- **MCP server**: `model-arena-mcp` (`rmcp` over local `stdio`), talking to the HTTP API using `~/.config/model-arena.json` (`MCP_APP_URL` / `MCP_APP_TOKEN` / `MCP_CF_ACCESS_*` overrides).
 - **Frontend**: Solid `2.0` (`solid-js@2.0.0-rc.*`, `@solidjs/web`, `@solidjs/vite-plugin`), Vite `8`, Vitest `5`, Bun `1.3.x`, and `openapi-fetch` + `openapi-typescript`.
 
 ## Household Authentication & Security Model
 
-- Multiple household users sign in with their own email + password accounts (`ALLOW_OPEN_REGISTRATION=true` by default; set `false` once household accounts exist to lock sign-ups).
-- `GET /api/users` and MCP `list_users` expose household member IDs and display names so domain tables can support shared household data, per-user targeting, or per-user state.
-- Browser mutations (`/api/...` unsafe methods) are protected by `HttpOnly; SameSite=Lax` cookies plus `Sec-Fetch-Site` / `Origin` CSRF checks in `src/auth.rs`.
+- Core auth, CSRF, session renewal, `pat_` bearer tokens, `forward_auth`, and Cloudflare Access live in the `rust-home-server` crate (`META` in `src/lib.rs` preserves display name, slug `model-arena`, and session cookie `model_arena_session`).
+- `APP_ENV=production` requires `FORWARD_AUTH_SECRET` or `CF_ACCESS_*` unless `ALLOW_LOCAL_AUTH=true` is set; in `APP_ENV=development` (or unset), local email + password auth works out of the box.
+- `GET /api/users` (in `src/routes.rs`) and MCP `list_users` expose household member IDs and display names (hydrated with `HOUSEHOLD_USERS_FILE` overrides when configured).
+- Browser mutations (`/api/...` unsafe methods) are protected by `HttpOnly; SameSite=Lax` cookies plus `Sec-Fetch-Site` / `Origin` CSRF checks in `rust_home_server::auth`.
 - Bearer token callers (`Authorization: Bearer pat_<uuid>_<secret>`) bypass cookie fallback completely: if an `Authorization` header is present, cookies are never consulted.
 
 ## Single-Source-of-Truth API Contract
 
-1. Add or update Axum handlers and request/response `#[derive(ToSchema)]` structs in `src/routes.rs` (or domain route modules wired into `routes::build_openapi_router`).
+1. Add or update Axum handlers and request/response `#[derive(ToSchema)]` structs in `src/routes.rs` (wired into `app::build_openapi_router` alongside `rust_home_server::routes::core_openapi_router`).
 2. Run `make spec` to regenerate both `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.
 3. Never hand-edit `docs/openapi.json` or `web/src/lib/api/schema.d.ts`. CI's `spec` job runs `make spec` without Postgres or `web/build` and fails on any diff.
 4. Keep `#[derive(Embed)]` isolated to `src/bin/server.rs` so `cargo run --bin openapi` never depends on `web/build`.
 5. Keep `[profile.release.build-override] debug = 1` in `Cargo.toml` so macOS `ld`/`dyld` links `sqlx-macros` cleanly during `--release` builds without changing the stripped release binaries.
+6. **Database migrations**: Keep frozen legacy sequential files (`0001_auth.sql`..`0005_idempotency_keys.sql`) byte-identical in `migrations/` (`LEGACY_SKIP_CORE_MIGRATIONS` in `src/lib.rs` skips the equivalent core migrations `20261122024740` and `20261201074209`). Create all new migrations with `make migration NAME=<snake_case>` so they get UTC timestamp prefixes.
 
 ## Solid 2.0 Rules (Do Not Write Solid 1.x or React)
 
@@ -57,11 +59,11 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **IndexedDB Parameterized Read Cache & Ordered Lane Outbox (`web/src/lib/offline/`)**:
   - `AppShell` uses `OfflineReadCache` (`buildCacheKey` + `swr`) for `/api/leaderboard`, `/api/coding-leaderboard` (`{ days, repo }`), and `/api/shadow-leaderboard` (`{ days, repo, track, championSource }`), serving cached leaderboards immediately offline and showing a subtle note only when a never-cached filter combination is requested offline.
   - Personal access token management (mint/revoke) remains online-only with clear offline feedback.
-- **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0005_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`, returns `422` on payload mismatch, `503` (`Retry-After: 1`) on concurrent in-flight duplicates, and `409` (`idempotency-outcome: indeterminate`) on timed-out/panicked claims.
+- **Backend `Idempotency-Key` Middleware (`rust_home_server::idempotency`, `migrations/0005_idempotency_keys.sql`)**: Layered inside `security_middleware` via `rust_home_server::routes::finalize_router` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*`, `/api/tokens*`, `/api/push*`, and `POST /api/files`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`, returns `422` on payload mismatch, `503` (`Retry-After: 1`) on concurrent in-flight duplicates, and `409` (`idempotency-outcome: indeterminate`) on timed-out/panicked claims.
 
 ## Commands
 
-- `make init MODULE=github.com/you/app NAME="My App"` - rename all template references for a new project.
+- `make migration NAME=add_items` - create a new UTC timestamped SQL migration in `migrations/`.
 - `make setup` - install frontend dependencies, copy `.env` if absent, and build `web/build` (if behind GitHub CFS, run `cd web && gh cfs -- bun install --frozen-lockfile`).
 - `make dev` - start the Rust API server on `:8080` and Vite HMR on `:5173`.
 - `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.

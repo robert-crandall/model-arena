@@ -15,8 +15,8 @@ use crate::arena::types::{
     classify_size_bucket, derive_candidate_keys, infer_lineage, is_trial_competing_role,
     is_valid_artifact_kind, is_valid_skill, model_effort_key, normalize_reasoning_effort,
 };
-use crate::auth::random_hex_secret;
-use crate::routes::ApiError;
+use rust_home_server::auth::random_hex_secret;
+use rust_home_server::routes::ApiError;
 
 /// Serializes per-user arena mutations without blocking `FOR KEY SHARE` foreign-key checks on child inserts.
 pub(crate) async fn lock_user_row(
@@ -207,7 +207,7 @@ pub async fn replace_roster(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit roster update");
-        ApiError::indeterminate("failed to update roster")
+        ApiError::internal("failed to update roster")
     })?;
 
     Ok(updated)
@@ -368,7 +368,7 @@ pub async fn start_trial(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit trial");
-        ApiError::indeterminate("failed to start trial")
+        ApiError::internal("failed to start trial")
     })?;
 
     Ok(row.into())
@@ -575,7 +575,7 @@ pub async fn decide_trial(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit trial decision");
-        ApiError::indeterminate("failed to decide trial")
+        ApiError::internal("failed to decide trial")
     })?;
 
     Ok(trial.into())
@@ -850,7 +850,7 @@ pub async fn select_panel(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit panel selection");
-        ApiError::indeterminate("failed to select panel")
+        ApiError::internal("failed to select panel")
     })?;
 
     Ok(out)
@@ -1555,7 +1555,7 @@ pub async fn record_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit record_run");
-        ApiError::indeterminate("failed to record run")
+        ApiError::internal("failed to record run")
     })?;
 
     Ok(RecordedRunOutput {
@@ -1614,7 +1614,7 @@ pub async fn override_candidate(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit override_candidate");
-        ApiError::indeterminate("failed to override candidate")
+        ApiError::internal("failed to override candidate")
     })?;
 
     Ok(OverrideCandidateResponse {
@@ -1878,7 +1878,7 @@ pub async fn record_coding_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit record_coding_run");
-        ApiError::indeterminate("failed to record coding run")
+        ApiError::internal("failed to record coding run")
     })?;
 
     Ok(RecordedCodingRunOutput {
@@ -1953,7 +1953,7 @@ pub async fn override_coding_run(
 
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit override_coding_run");
-        ApiError::indeterminate("failed to override coding run")
+        ApiError::internal("failed to override coding run")
     })?;
 
     Ok(OverrideCodingRunResponse {
