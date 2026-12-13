@@ -40,22 +40,21 @@ build: ## Build the Solid 2.0 SPA, then compile the release binary into bin/
 	chmod 0755 "$$tmp" && \
 	mv -f "$$tmp" bin/model-arena
 
-install-mcp: ## Build and install model-arena-mcp into ~/bin
-	mkdir -p "$(HOME)/bin"
+install-mcp: ## Build and install model-arena-mcp into ~/.local/bin
+	mkdir -p "$(HOME)/.local/bin"
 	cargo build --locked --release --bin model-arena-mcp
-	tmp=$$(mktemp "$(HOME)/bin/.model-arena-mcp.XXXXXX") || exit 1; \
+	tmp=$$(mktemp "$(HOME)/.local/bin/.model-arena-mcp.XXXXXX") || exit 1; \
 	trap 'rm -f "$$tmp"' EXIT; \
 	cp target/release/model-arena-mcp "$$tmp" && \
 	chmod 0755 "$$tmp" && \
-	mv -f "$$tmp" "$(HOME)/bin/model-arena-mcp"
-	@echo "installed $(HOME)/bin/model-arena-mcp"
+	mv -f "$$tmp" "$(HOME)/.local/bin/model-arena-mcp"
+	@echo "installed $(HOME)/.local/bin/model-arena-mcp"
 
 mcp-token: ## Sign in and mint an MCP token into ~/.config/model-arena.json
 	cargo run --locked --bin model-arena-mcp -- token
 
 mcp-config: ## Print the local stdio MCP client configuration
-	@printf '{\n  "mcpServers": {\n    "model-arena": { "command": "%s/bin/model-arena-mcp", "args": ["serve"] }\n  }\n}\n' \
-		"$(HOME)"
+	@printf '{\n  "mcpServers": {\n    "model-arena": { "command": "model-arena-mcp", "args": ["serve"] }\n  }\n}\n'
 
 run: ## Run the release binary built by `make build`
 	./bin/model-arena
