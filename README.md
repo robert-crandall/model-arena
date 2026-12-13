@@ -121,7 +121,7 @@ Vite serves on `http://localhost:5173` and proxies `/api` and `/healthz` to the 
 
 ## Local MCP Server (`model-arena-mcp`)
 
-Install the binary into `~/bin`, sign in once to mint a personal access token (saved with `0600` permissions to `~/.config/model-arena.json`), and print the MCP client config snippet:
+Install the binary into `~/.local/bin` (make sure it is on your `PATH`), sign in once to mint a personal access token (saved with `0600` permissions to `~/.config/model-arena.json`), and print the MCP client config snippet:
 
 ```bash
 make install-mcp

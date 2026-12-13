@@ -69,4 +69,4 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.
 - `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and frontend `tsc --noEmit`.
 - `make test` - run Rust unit + integration tests (`TEST_DATABASE_URL` enables Postgres tests) and frontend Vitest tests.
-- `make install-mcp` / `make mcp-token` / `make mcp-config` - install and configure `model-arena-mcp` for local `stdio` MCP clients.
+- `make install-mcp` / `make mcp-token` / `make mcp-config` - install `model-arena-mcp` into `~/.local/bin` and configure local `stdio` MCP clients.
